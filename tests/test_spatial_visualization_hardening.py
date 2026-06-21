@@ -1,0 +1,628 @@
+import os
+import subprocess
+import sys
+import dataclasses
+import builtins
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from common_io import CATALOG_HEADER_DTYPE, CATALOG_NAME
+from pair_counts import auto_pair_counts
+from pipeline_config import GlobalConfig, setup_common_argparse
+import HMF_Plot as hmf
+import Halo_Shape as shape
+import Spatial_Slices_Projection as spatial
+import TpCF as tpcf
+from Spatial_Slices_Projection import _compute_mst_edges
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _write_catalog(path: Path, rows: np.ndarray) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = np.array(
+        [(len(rows), len(rows), rows.shape[1], 0.2)],
+        dtype=CATALOG_HEADER_DTYPE,
+    )
+    with path.open("wb") as stream:
+        header.tofile(stream)
+        np.asarray(rows, dtype="<f4").tofile(stream)
+
+
+def test_shape_particle_cut_matches_cli_and_dataclass_defaults():
+    parser = setup_common_argparse("test")
+    args = parser.parse_args([])
+
+    assert GlobalConfig().shape_min_particles == args.shape_min_particles == 100
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"box_size": 0.0}, "box_size"),
+        ({"box_size": np.inf}, "box_size"),
+        ({"grid_size": 0}, "grid_size"),
+        ({"particle_mass": -1.0}, "particle_mass"),
+    ],
+)
+def test_global_config_rejects_nonphysical_box_and_particle_scales(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        GlobalConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"hmf_log_bin_step": 0.0}, "hmf_log_bin_step"),
+        ({"hmf_logm_min": 16.0, "hmf_logm_max": 16.0}, "hmf_logm_max"),
+        ({"hmf_logm_min": 10.0, "hmf_logm_max": 16.0, "hmf_log_bin_step": 0.13}, "integer multiple"),
+        ({"shape_logm_bin_step": -0.25}, "shape_logm_bin_step"),
+        ({"shape_logm_min": 15.5, "shape_logm_max": 11.5}, "shape_logm_max"),
+        ({"shape_logm_min": 11.5, "shape_logm_max": 15.5, "shape_logm_bin_step": 0.3}, "integer multiple"),
+    ],
+)
+def test_global_config_rejects_invalid_hmf_and_shape_bins(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        GlobalConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"num_files": 0}, "num_files"),
+        ({"num_workers": 0}, "num_workers"),
+        ({"num_slices": 0}, "num_slices"),
+        ({"plot_dpi": 0}, "plot_dpi"),
+        ({"min_particles": -1}, "min_particles"),
+        ({"shape_min_particles": -1}, "shape_min_particles"),
+        ({"slice_min_particles": -1}, "slice_min_particles"),
+    ],
+)
+def test_global_config_rejects_invalid_execution_and_selection_counts(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        GlobalConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"tensor_type": "xy"}, "tensor_type"),
+        ({"line_length_mode": "rms"}, "line_length_mode"),
+        ({"line_length_mode": "fixed", "norm_line_length": 0.0}, "norm_line_length"),
+        ({"filament_method": "friends-of-friends"}, "filament_method"),
+        ({"filament_mst_mean_sep_factor": 0.0}, "filament_mst_mean_sep_factor"),
+    ],
+)
+def test_global_config_rejects_invalid_spatial_modes(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        GlobalConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"tpcf_r_min": 0.0}, "tpcf_r_min"),
+        ({"tpcf_r_min": 5.0, "tpcf_r_max": 5.0}, "tpcf_r_max"),
+        ({"tpcf_log_bin_step": np.nan}, "tpcf_log_bin_step"),
+        ({"random_seed": 1.5}, "random_seed"),
+        ({"redshift": np.inf}, "redshift"),
+        ({"filament_mst_dist": 0.0}, "filament_mst_dist"),
+        ({"filament_tweb_th": np.nan}, "filament_tweb_th"),
+        ({"data_dir": ""}, "data_dir"),
+        ({"output_root": ""}, "output_root"),
+    ],
+)
+def test_global_config_rejects_invalid_remaining_numeric_and_path_settings(
+    kwargs, message
+):
+    with pytest.raises(ValueError, match=message):
+        GlobalConfig(**kwargs)
+
+
+def test_global_config_accepts_intentional_zero_cuts_and_auto_mst_sentinel():
+    config = GlobalConfig(
+        min_particles=0,
+        shape_min_particles=0,
+        slice_min_particles=0,
+        filament_mst_dist=-1.0,
+    )
+
+    assert config.filament_mst_dist == -1.0
+
+
+def test_shape_output_metadata_tracks_effective_selection():
+    config = GlobalConfig(shape_min_particles=100, shape_logm_min=11.5)
+
+    assert shape.shape_selection_label(config) == r"$N_p \geq 100$"
+    suffix = shape.shape_output_suffix(config)
+    assert "pN100" in suffix
+    assert "min11.5" in suffix
+
+
+def test_shape_tensor_labels_preserve_physical_space():
+    assert shape.tensor_display_label("xx") == "Eulerian (xx)"
+    assert shape.tensor_display_label("qq") == "Lagrangian (qq)"
+
+
+def test_shape_support_label_reports_valid_realizations_directly():
+    assert shape.shape_support_label(23, 500) == "n=23/500"
+    assert shape.shape_support_label(500, 500) is None
+
+
+def test_hmf_particle_guide_does_not_claim_convergence():
+    mass, label = hmf.hmf_particle_guide(GlobalConfig(), particle_count=100)
+
+    assert mass == pytest.approx(4.27e11)
+    assert "not convergence" in label
+
+
+def test_hmf_and_shape_bins_include_exact_configured_bounds_at_constant_width():
+    config = GlobalConfig()
+
+    hmf_log_edges = np.log10(hmf.get_mass_bin_edges(config))
+    shape_edges = shape.get_mass_bins(config)
+
+    assert hmf_log_edges[0] == pytest.approx(config.hmf_logm_min)
+    assert hmf_log_edges[-1] == pytest.approx(config.hmf_logm_max)
+    np.testing.assert_allclose(np.diff(hmf_log_edges), config.hmf_log_bin_step)
+    assert shape_edges[0] == pytest.approx(config.shape_logm_min)
+    assert shape_edges[-1] == pytest.approx(config.shape_logm_max)
+    np.testing.assert_allclose(np.diff(shape_edges), config.shape_logm_bin_step)
+
+
+def test_hmf_is_independent_of_2pcf_min_particles_knob():
+    # The HMF completeness floor is the catalog particle floor, not the 2pCF
+    # sampling cut. Raising min_particles must not silently zero straddling
+    # bins whose counts are still in the histogram.
+    rng = np.random.default_rng(0)
+    n = 5000
+
+    class FakeCatalog:
+        def __init__(self, particles):
+            self._p = particles
+
+        @property
+        def particles(self):
+            return self._p
+
+        def __len__(self):
+            return len(self._p)
+
+    # Particle counts spanning the catalog floor (20) up to well-resolved halos.
+    particles = np.concatenate([
+        rng.integers(20, 60, size=n // 2),
+        rng.integers(60, 2000, size=n - n // 2),
+    ]).astype(float)
+    data = FakeCatalog(particles)
+
+    base = hmf.worker_task(data, 0, GlobalConfig(min_particles=0))[1]
+    raised = hmf.worker_task(data, 0, GlobalConfig(min_particles=50))[1]
+
+    np.testing.assert_array_equal(base, raised)
+
+
+def test_auto_mst_threshold_uses_actual_point_count_not_unfiltered_halo_count():
+    config = GlobalConfig(
+        box_size=100.0,
+        filament_method="MST",
+        filament_mst_dist=-1.0,
+        filament_mst_mean_sep_factor=1.0,
+    )
+    pos = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ],
+        dtype=float,
+    )
+
+    # Deliberately pass a stale pre-filter count.  The threshold must be tied
+    # to the point cloud actually sent to the MST, not to halos filtered out
+    # before visualization.
+    result = _compute_mst_edges(pos, config, nhalo=64)
+
+    threshold = next(iter(result.keys()))
+    assert threshold == pytest.approx(50.0)
+
+
+def test_mst_positions_are_wrapped_into_periodic_box_before_kdtree():
+    config = GlobalConfig(
+        box_size=100.0,
+        filament_method="MST",
+        filament_mst_dist=10.0,
+    )
+    pos = np.array(
+        [
+            [100.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=float,
+    )
+
+    result = _compute_mst_edges(pos, config, nhalo=3)
+
+    assert 10.0 in result
+
+
+def test_spatial_tensor_props_do_not_encode_undefined_shapes_as_triaxiality_half():
+    tensors = np.stack(
+        [
+            np.eye(3),
+            np.diag([3.0, 2.0, 1.0]),
+            np.diag([1.0, 1.0, 0.0]),
+        ]
+    ).reshape(-1, 9)
+
+    triax, valid, _ = spatial._tensor_props_batch(tensors)
+
+    np.testing.assert_array_equal(valid, [False, True, False])
+    assert np.isnan(triax[0])
+    assert triax[1] == pytest.approx(0.5)
+    assert np.isnan(triax[2])
+
+
+def test_projected_major_axis_rejects_direction_degenerate_projection():
+    assert spatial._projected_major_axis(np.diag([2.0, 2.0, 1.0]), 0, 1) is None
+
+    direction, variance = spatial._projected_major_axis(
+        np.diag([3.0, 2.0, 1.0]), 0, 1
+    )
+    np.testing.assert_allclose(np.abs(direction), [1.0, 0.0])
+    assert variance == pytest.approx(3.0)
+
+
+def test_worker_task_computes_mst_only_for_requested_tensor(monkeypatch, tmp_path):
+    class FakeCatalog:
+        def __init__(self, mask=None):
+            idx = np.array([0]) if mask is None else np.where(mask)[0]
+            self.particles = np.array([100.0])[idx]
+            self.positions = np.array([[0.0, 0.0, 0.0]], dtype=float)[idx]
+            self.pos_lagrangian = np.array([[0.0, 0.0, 0.0]], dtype=float)[idx]
+            eye = np.eye(3, dtype=float).reshape(1, 9)
+            self.xx_flat = eye[idx]
+            self.qq_flat = eye[idx]
+            self.lambda_tide_catalog = np.zeros((len(idx), 3), dtype=float)
+
+        def __len__(self):
+            return len(self.particles)
+
+        @property
+        def shape(self):
+            return (len(self), 98)
+
+        def __getitem__(self, key):
+            if isinstance(key, np.ndarray) and key.dtype == bool:
+                return FakeCatalog(key)
+            raise TypeError(key)
+
+    calls = []
+
+    def fake_compute_mst_edges(pos, config, nhalo=None, verbose_label=""):
+        calls.append(verbose_label.split()[-1])
+        return {1.0: None}
+
+    monkeypatch.setattr(spatial, "_compute_mst_edges", fake_compute_mst_edges)
+    monkeypatch.setattr(spatial, "make_3panel_plot_scatter", lambda *args, **kwargs: None)
+
+    config = GlobalConfig(
+        output_root=str(tmp_path),
+        tensor_type="xx",
+        num_slices=1,
+        filament_method="MST",
+    )
+
+    assert spatial.worker_task(FakeCatalog(), 0, config, str(tmp_path))
+    assert calls == ["xx"]
+
+
+def test_spatial_output_estimate_skips_duplicate_single_slice_fullbox():
+    assert spatial.estimated_pngs_per_file(
+        GlobalConfig(num_slices=1, tensor_type="xx")
+    ) == 3
+    assert spatial.estimated_pngs_per_file(
+        GlobalConfig(num_slices=2, tensor_type="xx")
+    ) == 9
+    assert spatial.estimated_pngs_per_file(
+        GlobalConfig(num_slices=1, tensor_type="both")
+    ) == 6
+
+
+def test_spatial_output_suffix_records_render_defining_settings():
+    config = GlobalConfig(
+        slice_min_particles=40,
+        num_slices=4,
+        box_size=120.0,
+        grid_size=512,
+        line_length_mode="fixed",
+        norm_line_length=2.5,
+        filament_method="all",
+        filament_tweb_th=7.5e-12,
+    )
+
+    suffix = spatial.spatial_output_suffix(config)
+
+    assert "pN40" in suffix
+    assert "ns4" in suffix
+    assert "box120" in suffix
+    assert "grid512" in suffix
+    assert "line-fixed2.5" in suffix
+    assert "tweb7.5e-12" in suffix
+
+
+def test_spatial_numeric_token_does_not_collapse_distinct_mst_thresholds():
+    assert spatial._numeric_token(2.004) != spatial._numeric_token(2.005)
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    ["HMF_Plot", "Halo_Shape", "Spatial_Slices_Projection", "TpCF"],
+)
+def test_visualization_modules_configure_matplotlib_cache_before_import(module_name):
+    env = os.environ.copy()
+    env.pop("MPLCONFIGDIR", None)
+    env["PYTHONPATH"] = str(ROOT)
+
+    proc = subprocess.run(
+        [sys.executable, "-c", f"import {module_name}"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert "Matplotlib created a temporary cache directory" not in proc.stderr
+    assert "not a writable directory" not in proc.stderr
+
+
+def test_tpcf_single_realization_scatter_is_undefined():
+    mean, scatter, support = tpcf._nan_mean_scatter(
+        np.array([[1.5, np.nan]], dtype=float)
+    )
+
+    np.testing.assert_allclose(mean[0], 1.5)
+    assert np.isnan(scatter[0])
+    assert np.isnan(mean[1]) and np.isnan(scatter[1])
+    np.testing.assert_array_equal(support, [1, 0])
+
+
+def test_tpcf_output_suffix_records_particle_selection():
+    suffix = tpcf.tpcf_output_suffix(
+        GlobalConfig(min_particles=40, random_seed=17),
+        pbc=True,
+        random_n=3000,
+        approx_dr=True,
+    )
+
+    assert "pN40" in suffix
+    assert "PBC" in suffix
+    assert "rN3000" in suffix
+    assert "seed17" in suffix
+    assert "approxDR" in suffix
+    assert tpcf.tpcf_selection_label(GlobalConfig(min_particles=40)) == r"$N_p \geq 40$"
+    assert tpcf.tpcf_selection_label(GlobalConfig(min_particles=0)) == "All catalog halos"
+
+
+def test_tpcf_overlay_rejects_mixed_geometry_or_selection():
+    base = GlobalConfig(min_particles=20)
+
+    with pytest.raises(ValueError, match="min_particles"):
+        tpcf.validate_tpcf_overlay_configs(
+            [base, dataclasses.replace(base, min_particles=40)], pbc=True
+        )
+    with pytest.raises(ValueError, match="box_size"):
+        tpcf.validate_tpcf_overlay_configs(
+            [base, dataclasses.replace(base, box_size=200.0)], pbc=True
+        )
+
+
+@pytest.mark.parametrize(
+    ("updates", "pbc", "message"),
+    [
+        ({"tpcf_r_min": 0.0}, False, "tpcf_r_min"),
+        ({"tpcf_r_min": 5.0, "tpcf_r_max": 5.0}, False, "tpcf_r_max"),
+        ({"tpcf_log_bin_step": 0.0}, False, "tpcf_log_bin_step"),
+        ({"box_size": 100.0, "tpcf_r_min": 50.0}, True, "box_size / 2"),
+    ],
+)
+def test_tpcf_binning_defensively_rejects_mutated_nonphysical_ranges(
+    updates, pbc, message
+):
+    config = GlobalConfig()
+    for name, value in updates.items():
+        setattr(config, name, value)
+
+    with pytest.raises(ValueError, match=message):
+        tpcf.get_binning(config, pbc=pbc)
+
+
+def test_rr_requires_at_least_two_random_points(tmp_path):
+    config = GlobalConfig(output_root=str(tmp_path), num_workers=1)
+
+    with pytest.raises(ValueError, match="random_n"):
+        tpcf.generate_rr(config, pbc=True, random_n=1)
+
+
+def test_dd_cache_round_trip_and_same_size_source_mutation_rejection(tmp_path):
+    catalog_path = tmp_path / "FoF_R" / "resR0" / CATALOG_NAME
+    rows = np.zeros((5, 98), dtype="<f4")
+    rows[:, 0] = [20, 25, 40, 60, 100]
+    rows[:, 1:4] = [
+        [1, 1, 1],
+        [4, 1, 1],
+        [10, 1, 1],
+        [250, 1, 1],
+        [128, 128, 128],
+    ]
+    _write_catalog(catalog_path, rows)
+    config = GlobalConfig(
+        data_dir=str(tmp_path / "FoF_R"),
+        data_prefix="resR",
+        output_root=str(tmp_path / "output"),
+        num_files=1,
+        min_particles=20,
+    )
+    edges, _ = tpcf.get_binning(config, pbc=True)
+
+    cache_path = tpcf.compute_dd_cache_entry(0, config, True, edges)
+    loaded = tpcf.load_valid_dd_counts(0, config, True, edges)
+    positions = rows[:, 1:4].astype(np.float64) * config.coord_scale
+    positions %= config.box_size
+    expected = auto_pair_counts(positions, edges, boxsize=config.box_size)
+
+    assert cache_path.startswith(tpcf.get_dd_cache_dir(config, True, edges))
+    np.testing.assert_array_equal(loaded, expected)
+
+    original_mtime_ns = catalog_path.stat().st_mtime_ns
+    rows[1, 1] += 0.25
+    _write_catalog(catalog_path, rows)
+    os.utime(catalog_path, ns=(original_mtime_ns, original_mtime_ns))
+
+    assert tpcf.load_valid_dd_counts(0, config, True, edges) is None
+
+
+def test_dd_cache_rejects_selection_change_and_count_corruption(tmp_path):
+    catalog_path = tmp_path / "FoF_R" / "resR0" / CATALOG_NAME
+    rows = np.zeros((4, 98), dtype="<f4")
+    rows[:, 0] = [20, 30, 40, 50]
+    rows[:, 1:4] = [[1, 1, 1], [3, 1, 1], [8, 1, 1], [20, 1, 1]]
+    _write_catalog(catalog_path, rows)
+    config = GlobalConfig(
+        data_dir=str(tmp_path / "FoF_R"),
+        data_prefix="resR",
+        output_root=str(tmp_path / "output"),
+        num_files=1,
+        min_particles=20,
+    )
+    edges, _ = tpcf.get_binning(config, pbc=False)
+    cache_path = Path(tpcf.compute_dd_cache_entry(0, config, False, edges))
+
+    changed_cut = dataclasses.replace(config, min_particles=40)
+    assert tpcf.load_valid_dd_counts(0, changed_cut, False, edges) is None
+
+    with np.load(cache_path, allow_pickle=False) as cached:
+        counts = np.asarray(cached["counts"]).copy()
+        metadata = np.asarray(cached["metadata"]).copy()
+    counts[0] += 1
+    np.savez_compressed(cache_path, counts=counts, metadata=metadata)
+
+    assert tpcf.load_valid_dd_counts(0, config, False, edges) is None
+
+
+def test_rr_cache_rejects_same_shape_count_corruption(tmp_path):
+    config = GlobalConfig(
+        output_root=str(tmp_path / "output"),
+        num_workers=1,
+        random_seed=7,
+        tpcf_r_min=0.5,
+        tpcf_r_max=20.0,
+    )
+    random_n = 32
+    _, counts_path, _ = tpcf.generate_rr(config, pbc=True, random_n=random_n)
+    expected_counts = np.load(counts_path).copy()
+    corrupted = expected_counts.copy()
+    corrupted[0] += 1
+    np.save(counts_path, corrupted)
+
+    tpcf.generate_rr(config, pbc=True, random_n=random_n)
+
+    np.testing.assert_array_equal(np.load(counts_path), expected_counts)
+
+
+def test_rr_generation_does_not_mutate_global_numpy_rng(tmp_path):
+    config = GlobalConfig(
+        output_root=str(tmp_path / "output"),
+        num_workers=1,
+        random_seed=11,
+        tpcf_r_min=0.5,
+        tpcf_r_max=10.0,
+    )
+    np.random.seed(1234)
+    expected = np.random.random(4)
+    np.random.seed(1234)
+
+    tpcf.generate_rr(config, pbc=True, random_n=16)
+    actual = np.random.random(4)
+
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_hmf_populated_xlim_uses_all_datasets():
+    centers = np.array([10.0, 100.0, 1000.0])
+    means = [
+        np.array([0.0, 2.0, 0.0]),
+        np.array([1.0, 0.0, 3.0]),
+    ]
+
+    assert hmf.populated_mass_limits(means, centers, (1.0, 1.0e4)) == pytest.approx(
+        (10.0 / 1.5, 1000.0 * 1.5)
+    )
+
+
+def test_hmf_single_realization_scatter_is_undefined():
+    mean, scatter = hmf.ensemble_mean_scatter(
+        np.array([[1.0, 0.0]], dtype=float)
+    )
+
+    np.testing.assert_array_equal(mean, [1.0, 0.0])
+    assert np.isnan(scatter).all()
+
+
+def test_hmf_overlay_rejects_mixed_mass_bins():
+    base = GlobalConfig(hmf_logm_min=10.0, hmf_logm_max=16.0)
+    shifted = dataclasses.replace(base, hmf_logm_min=10.5, hmf_logm_max=16.5)
+
+    with pytest.raises(ValueError, match="hmf_logm_min"):
+        hmf.validate_hmf_overlay_configs([base, shifted])
+
+
+def test_hmf_reference_import_failure_falls_back_to_single_panel(
+    monkeypatch, tmp_path
+):
+    config = GlobalConfig(output_root=str(tmp_path), plot_dpi=60)
+    n_bins = len(hmf.get_mass_bin_edges(config)) - 1
+    datasets = [
+        ("synthetic", np.ones((2, n_bins)), 2, 2 * n_bins, config),
+    ]
+    real_import = builtins.__import__
+
+    def import_without_colossus(name, *args, **kwargs):
+        if name.startswith("colossus"):
+            raise ImportError("simulated missing optional dependency")
+        return real_import(name, *args, **kwargs)
+
+    saved_axis_counts = []
+    monkeypatch.setattr(builtins, "__import__", import_without_colossus)
+    monkeypatch.setattr(
+        hmf.plt,
+        "savefig",
+        lambda *args, **kwargs: saved_axis_counts.append(len(hmf.plt.gcf().axes)),
+    )
+
+    hmf.plot_ensemble_multi(datasets, config, draw_reference=True)
+
+    assert saved_axis_counts == [1]
+
+
+def test_shape_overlay_rejects_mixed_bins_or_selection():
+    base = GlobalConfig(shape_min_particles=100)
+
+    with pytest.raises(ValueError, match="shape_logm_min"):
+        shape.validate_shape_overlay_configs(
+            [base, dataclasses.replace(base, shape_logm_min=12.0)]
+        )
+    with pytest.raises(ValueError, match="shape_min_particles"):
+        shape.validate_shape_overlay_configs(
+            [base, dataclasses.replace(base, shape_min_particles=200)]
+        )
