@@ -2,8 +2,9 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .DS_Store
-.agent
+.agents
 .claude
 .vscode
 output/
 data/
+docs/
