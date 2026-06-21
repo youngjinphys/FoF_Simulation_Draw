@@ -25,7 +25,12 @@ import os
 import time
 from multiprocessing import Pool
 
-from pipeline_config import setup_common_argparse, get_global_config, GlobalConfig
+from pipeline_config import (
+    setup_common_argparse,
+    get_global_config,
+    GlobalConfig,
+    numeric_token,
+)
 
 import numpy as np
 import matplotlib
@@ -45,7 +50,7 @@ MAJOR_AXIS_LINE_COLOR = "black"  # deliberately outside every colorbar
 
 def _numeric_token(value: float) -> str:
     """Stable compact numeric token for paths without two-decimal collisions."""
-    return format(float(value), ".10g")
+    return numeric_token(value)
 
 
 def spatial_output_suffix(config: GlobalConfig) -> str:

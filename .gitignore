@@ -7,5 +7,3 @@ __pycache__/
 .vscode
 output/
 data/
-docs/
-tests/

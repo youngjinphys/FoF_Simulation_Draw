@@ -16,7 +16,12 @@ from functools import partial
 
 # Import the central config before NumPy/Matplotlib so it can establish thread
 # limits and a writable Matplotlib cache for standalone and worker processes.
-from pipeline_config import setup_common_argparse, get_configs_from_args, GlobalConfig
+from pipeline_config import (
+    setup_common_argparse,
+    get_configs_from_args,
+    GlobalConfig,
+    numeric_token,
+)
 
 import numpy as np
 import matplotlib
@@ -38,6 +43,14 @@ def get_mass_bin_edges(config: GlobalConfig) -> np.ndarray:
     )
     log_edges = np.linspace(config.hmf_logm_min, config.hmf_logm_max, num_bins + 1)
     return 10.0 ** log_edges
+
+
+def hmf_output_suffix(config: GlobalConfig) -> str:
+    return (
+        f"_step{numeric_token(config.hmf_log_bin_step, min_decimals=2)}"
+        f"_min{numeric_token(config.hmf_logm_min, min_decimals=1)}"
+        f"_max{numeric_token(config.hmf_logm_max, min_decimals=1)}"
+    )
 
 
 def ensemble_mean_scatter(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -184,7 +197,7 @@ def plot_ensemble_multi(datasets: list, base_config: GlobalConfig, draw_referenc
         
         # Save CSV per dataset
         out_dir = config.output_dir("HMF")
-        param_suffix = f"_step{log_bin_step:.2f}_min{config.hmf_logm_min:.1f}_max{config.hmf_logm_max:.1f}"
+        param_suffix = hmf_output_suffix(config)
         rows = np.column_stack([bin_edges[:-1], bin_edges[1:], bin_centers, mean_dndlogM, std_dndlogM, np.full(len(bin_centers), n_files, dtype=float)])
         np.savetxt(
             os.path.join(out_dir, config.output_filename(f'mass_function_ensemble{param_suffix}', ext='csv')),
@@ -247,10 +260,7 @@ def plot_ensemble_multi(datasets: list, base_config: GlobalConfig, draw_referenc
         ax2.grid(True, which='both', ls='--', alpha=0.4)
 
     plt.tight_layout()
-    overlay_suffix = (
-        f"_step{base_config.hmf_log_bin_step:.2f}"
-        f"_min{base_config.hmf_logm_min:.1f}_max{base_config.hmf_logm_max:.1f}"
-    )
+    overlay_suffix = hmf_output_suffix(base_config)
     out_name = f"overlay_mass_function{overlay_suffix}.png"
     plt.savefig(os.path.join(out_dir_all, out_name), dpi=base_config.plot_dpi, bbox_inches='tight', transparent=True)
     plt.close(fig)

@@ -16,6 +16,24 @@ os.environ.setdefault(
 )
 os.makedirs(os.environ["MPLCONFIGDIR"], exist_ok=True)
 
+
+def numeric_token(value: float, min_decimals: int = 0) -> str:
+    """
+    Stable compact numeric token for output paths without rounding collisions.
+
+    ``min_decimals`` preserves legacy/readable tokens such as ``0.10`` while
+    still retaining additional significant digits when the input needs them.
+    """
+    token = format(float(value), ".10g")
+    if min_decimals > 0 and "e" not in token.lower():
+        if "." not in token:
+            token += "."
+        decimals = len(token.partition(".")[2])
+        if decimals < min_decimals:
+            token += "0" * (min_decimals - decimals)
+    return token
+
+
 @dataclass
 class GlobalConfig:
     """
@@ -146,14 +164,10 @@ class GlobalConfig:
             ("hmf", "hmf_log_bin_step"),
             ("shape", "shape_logm_bin_step"),
         ):
+            for name in (f"{prefix}_logm_min", f"{prefix}_logm_max"):
+                require_finite_real(name)
             lower = getattr(self, f"{prefix}_logm_min")
             upper = getattr(self, f"{prefix}_logm_max")
-            for name, value in (
-                (f"{prefix}_logm_min", lower),
-                (f"{prefix}_logm_max", upper),
-            ):
-                if not isinstance(value, Real) or not math.isfinite(value):
-                    raise ValueError(f"{name} must be finite, got {value!r}")
             require_positive_real(step_name)
             if upper <= lower:
                 raise ValueError(
@@ -182,9 +196,11 @@ class GlobalConfig:
                 f"got {self.line_length_mode!r}"
             )
         require_positive_real("norm_line_length")
+        if self.filament_method == "none":
+            self.filament_method = None
         if self.filament_method not in {"MST", "T-web", "all", None}:
             raise ValueError(
-                "filament_method must be 'MST', 'T-web', 'all', or None, "
+                "filament_method must be 'MST', 'T-web', 'all', 'none', or None, "
                 f"got {self.filament_method!r}"
             )
         require_positive_real("filament_mst_mean_sep_factor")

@@ -4,7 +4,12 @@ import time
 import argparse
 from multiprocessing import Pool
 
-from pipeline_config import setup_common_argparse, get_configs_from_args, GlobalConfig
+from pipeline_config import (
+    setup_common_argparse,
+    get_configs_from_args,
+    GlobalConfig,
+    numeric_token,
+)
 
 import numpy as np
 from scipy.stats import binned_statistic
@@ -64,9 +69,9 @@ def shape_selection_label(config: GlobalConfig) -> str:
 def shape_output_suffix(config: GlobalConfig) -> str:
     return (
         f"_pN{config.shape_min_particles}"
-        f"_step{config.shape_logm_bin_step:.2f}"
-        f"_min{config.shape_logm_min:.1f}"
-        f"_max{config.shape_logm_max:.1f}"
+        f"_step{numeric_token(config.shape_logm_bin_step, min_decimals=2)}"
+        f"_min{numeric_token(config.shape_logm_min, min_decimals=1)}"
+        f"_max{numeric_token(config.shape_logm_max, min_decimals=1)}"
     )
 
 
