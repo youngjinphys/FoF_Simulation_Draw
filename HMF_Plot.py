@@ -47,6 +47,8 @@ def get_mass_bin_edges(config: GlobalConfig) -> np.ndarray:
 
 def hmf_output_suffix(config: GlobalConfig) -> str:
     return (
+        f"_L{numeric_token(config.box_size)}"
+        f"_pm{numeric_token(config.particle_mass)}"
         f"_step{numeric_token(config.hmf_log_bin_step, min_decimals=2)}"
         f"_min{numeric_token(config.hmf_logm_min, min_decimals=1)}"
         f"_max{numeric_token(config.hmf_logm_max, min_decimals=1)}"

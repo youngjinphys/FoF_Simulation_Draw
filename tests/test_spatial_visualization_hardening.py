@@ -194,7 +194,23 @@ def test_hmf_and_shape_bins_include_exact_configured_bounds_at_constant_width():
 
 
 def test_hmf_output_suffix_preserves_default_readable_precision():
-    assert hmf.hmf_output_suffix(GlobalConfig()) == "_step0.10_min10.0_max16.0"
+    assert hmf.hmf_output_suffix(GlobalConfig()) == (
+        "_L100_pm4.27e9_step0.10_min10.0_max16.0"
+    )
+
+
+def test_hmf_and_shape_suffixes_track_physical_mass_and_volume_scales():
+    base = GlobalConfig()
+
+    assert hmf.hmf_output_suffix(base) != hmf.hmf_output_suffix(
+        dataclasses.replace(base, box_size=120.0)
+    )
+    assert hmf.hmf_output_suffix(base) != hmf.hmf_output_suffix(
+        dataclasses.replace(base, particle_mass=5.0e9)
+    )
+    assert shape.shape_output_suffix(base) != shape.shape_output_suffix(
+        dataclasses.replace(base, particle_mass=5.0e9)
+    )
 
 
 def test_hmf_and_shape_output_suffixes_preserve_distinct_fractional_bin_configs():
@@ -315,6 +331,30 @@ def test_projected_major_axis_rejects_direction_degenerate_projection():
     assert variance == pytest.approx(3.0)
 
 
+def test_tweb_selection_excludes_nonfinite_rows():
+    tide_evals = np.array(
+        [
+            [2.0e-11, 1.0e-11, np.nan],
+            [2.0e-11, 1.0e-11, -2.0e-11],
+            [2.0e-11, np.inf, 1.0e-11],
+        ]
+    )
+
+    selected, l3_max = spatial._tweb_selection(tide_evals, 5.0e-12)
+
+    np.testing.assert_array_equal(selected, [False, True, False])
+    assert np.isfinite(l3_max) and l3_max > 0.0
+
+
+def test_tweb_selection_keeps_positive_scale_for_zero_lambda3():
+    selected, l3_max = spatial._tweb_selection(
+        np.zeros((2, 3), dtype=float), -1.0e-12
+    )
+
+    np.testing.assert_array_equal(selected, [True, True])
+    assert np.isfinite(l3_max) and l3_max > 0.0
+
+
 def test_worker_task_computes_mst_only_for_requested_tensor(monkeypatch, tmp_path):
     class FakeCatalog:
         def __init__(self, mask=None):
@@ -359,6 +399,51 @@ def test_worker_task_computes_mst_only_for_requested_tensor(monkeypatch, tmp_pat
     assert calls == ["xx"]
 
 
+def test_qq_only_render_does_not_claim_eulerian_tweb_overlay(monkeypatch, tmp_path):
+    class FakeCatalog:
+        particles = np.array([100.0])
+        positions = np.array([[1.0, 1.0, 1.0]], dtype=float)
+        pos_lagrangian = np.array([[2.0, 2.0, 2.0]], dtype=float)
+        xx_flat = np.diag([3.0, 2.0, 1.0]).reshape(1, 9)
+        qq_flat = xx_flat
+        lambda_tide_catalog = np.array([[2.0e-11, 1.0e-11, -1.0e-11]])
+
+        def __len__(self):
+            return 1
+
+        @property
+        def shape(self):
+            return (1, 98)
+
+        def __getitem__(self, key):
+            if isinstance(key, np.ndarray) and key.dtype == bool:
+                return self
+            raise TypeError(key)
+
+    rendered = []
+    monkeypatch.setattr(
+        spatial,
+        "make_3panel_plot_scatter",
+        lambda *args, **kwargs: rendered.append(
+            (args[4], Path(args[6]).name, args[9])
+        ),
+    )
+    config = GlobalConfig(
+        tensor_type="qq",
+        num_slices=1,
+        filament_method="T-web",
+    )
+
+    assert spatial.worker_task(FakeCatalog(), 0, config, str(tmp_path))
+
+    assert len(rendered) == 1
+    title, filename, nodes = rendered[0]
+    assert "T-web" not in title
+    assert "Tweb" not in filename
+    assert "tweb" not in filename
+    assert all(not panel_nodes for panel_nodes in nodes)
+
+
 def test_spatial_output_estimate_skips_duplicate_single_slice_fullbox():
     assert spatial.estimated_pngs_per_file(
         GlobalConfig(num_slices=1, tensor_type="xx")
@@ -391,6 +476,92 @@ def test_spatial_output_suffix_records_render_defining_settings():
     assert "grid512" in suffix
     assert "line-fixed2.5" in suffix
     assert "tweb7.5e-12" in suffix
+
+
+def test_spatial_catalog_suffix_excludes_render_only_settings():
+    base = GlobalConfig(
+        slice_min_particles=40,
+        num_slices=4,
+        box_size=120.0,
+        grid_size=512,
+        line_length_mode="uniform",
+        filament_method="MST",
+    )
+    render_variant = GlobalConfig(
+        slice_min_particles=40,
+        num_slices=4,
+        box_size=120.0,
+        grid_size=512,
+        line_length_mode="fixed",
+        norm_line_length=2.5,
+        filament_method="all",
+        filament_tweb_th=7.5e-12,
+    )
+
+    assert spatial.spatial_catalog_suffix(base) == spatial.spatial_catalog_suffix(
+        render_variant
+    )
+    assert spatial.spatial_output_suffix(base) != spatial.spatial_output_suffix(
+        render_variant
+    )
+
+
+def test_mst_component_csv_uses_catalog_suffix_and_mpc_per_h_units(
+    monkeypatch, tmp_path
+):
+    class FakeCatalog:
+        particles = np.array([100.0])
+        positions = np.array([[0.0, 0.0, 0.0]], dtype=float)
+        pos_lagrangian = np.array([[0.0, 0.0, 0.0]], dtype=float)
+        xx_flat = np.eye(3, dtype=float).reshape(1, 9)
+        qq_flat = xx_flat
+        lambda_tide_catalog = np.zeros((1, 3), dtype=float)
+
+        def __len__(self):
+            return 1
+
+        @property
+        def shape(self):
+            return (1, 98)
+
+        def __getitem__(self, key):
+            if isinstance(key, np.ndarray) and key.dtype == bool:
+                return self
+            raise TypeError(key)
+
+    catalog = [(0, 3, 1.0, 0.5, 0.5, 0.5, 1, 1, 1, 2.0)]
+    payload = {
+        "edges": np.empty((0, 6)),
+        "sizes": np.empty(0),
+        "comp_ids": np.empty(0, dtype=int),
+        "catalog": catalog,
+    }
+    monkeypatch.setattr(
+        spatial,
+        "_compute_mst_edges",
+        lambda *args, **kwargs: {1.0: payload},
+    )
+    monkeypatch.setattr(
+        spatial, "make_3panel_plot_scatter", lambda *args, **kwargs: None
+    )
+    config = GlobalConfig(
+        tensor_type="xx",
+        num_slices=1,
+        line_length_mode="fixed",
+        norm_line_length=2.5,
+        filament_method="all",
+        filament_tweb_th=7.5e-12,
+    )
+
+    assert spatial.worker_task(FakeCatalog(), 0, config, str(tmp_path))
+
+    csv_path = next(tmp_path.rglob("mst_components_*.csv"))
+    assert "line-" not in csv_path.name
+    assert "tweb" not in csv_path.name
+    header = csv_path.read_text().splitlines()[0]
+    assert "diameter_mpc_per_h" in header
+    assert "extent_x_mpc_per_h" in header
+    assert "total_edge_len_mpc_per_h" in header
 
 
 def test_spatial_numeric_token_does_not_collapse_distinct_mst_thresholds():
@@ -440,12 +611,63 @@ def test_tpcf_output_suffix_records_particle_selection():
     )
 
     assert "pN40" in suffix
+    assert "L100" in suffix
+    assert "g256" in suffix
     assert "PBC" in suffix
     assert "rN3000" in suffix
     assert "seed17" in suffix
     assert "approxDR" in suffix
     assert tpcf.tpcf_selection_label(GlobalConfig(min_particles=40)) == r"$N_p \geq 40$"
     assert tpcf.tpcf_selection_label(GlobalConfig(min_particles=0)) == "All catalog halos"
+
+
+def test_tpcf_output_suffix_tracks_coordinate_scaling():
+    base = GlobalConfig(tpcf_r_max=20.0)
+
+    assert tpcf.tpcf_output_suffix(base, True, 100) != tpcf.tpcf_output_suffix(
+        dataclasses.replace(base, box_size=120.0), True, 100
+    )
+    assert tpcf.tpcf_output_suffix(base, True, 100) != tpcf.tpcf_output_suffix(
+        dataclasses.replace(base, grid_size=512), True, 100
+    )
+
+
+def test_tpcf_pbc_names_and_rr_cache_use_effective_radial_range(tmp_path):
+    base = GlobalConfig(
+        output_root=str(tmp_path),
+        box_size=100.0,
+        tpcf_r_max=100.0,
+    )
+    wider_request = dataclasses.replace(base, tpcf_r_max=173.3)
+
+    base_edges, _ = tpcf.get_binning(base, pbc=True)
+    wider_edges, _ = tpcf.get_binning(wider_request, pbc=True)
+    np.testing.assert_array_equal(base_edges, wider_edges)
+    assert base_edges[-1] == pytest.approx(50.0)
+
+    base_suffix = tpcf.tpcf_output_suffix(base, True, 500_000)
+    wider_suffix = tpcf.tpcf_output_suffix(wider_request, True, 500_000)
+    assert base_suffix == wider_suffix
+    assert "rmax50" in base_suffix
+
+    assert tpcf.get_rr_paths(base, True, 500_000) == tpcf.get_rr_paths(
+        wider_request, True, 500_000
+    )
+
+
+def test_tpcf_names_do_not_collapse_distinct_effective_bin_edges(tmp_path):
+    base = GlobalConfig(output_root=str(tmp_path), tpcf_r_max=20.0)
+    shifted = dataclasses.replace(base, tpcf_r_max=20.000001)
+    base_edges, _ = tpcf.get_binning(base, pbc=True)
+    shifted_edges, _ = tpcf.get_binning(shifted, pbc=True)
+    assert not np.array_equal(base_edges, shifted_edges)
+
+    assert tpcf.tpcf_output_suffix(
+        base, True, 100
+    ) != tpcf.tpcf_output_suffix(shifted, True, 100)
+    assert tpcf.get_rr_paths(base, True, 100) != tpcf.get_rr_paths(
+        shifted, True, 100
+    )
 
 
 def test_tpcf_overlay_rejects_mixed_geometry_or_selection():
@@ -479,6 +701,23 @@ def test_tpcf_binning_defensively_rejects_mutated_nonphysical_ranges(
 
     with pytest.raises(ValueError, match=message):
         tpcf.get_binning(config, pbc=pbc)
+
+
+@pytest.mark.parametrize("pbc", [True, False])
+def test_tpcf_binning_respects_requested_upper_bound(pbc):
+    config = GlobalConfig(
+        box_size=100.0,
+        tpcf_r_min=0.5,
+        tpcf_r_max=20.0,
+        tpcf_log_bin_step=0.05,
+    )
+
+    edges, centers = tpcf.get_binning(config, pbc=pbc)
+
+    assert edges[0] == pytest.approx(0.5)
+    assert edges[-1] == pytest.approx(20.0)
+    assert np.all(np.diff(edges) > 0.0)
+    assert len(centers) == len(edges) - 1
 
 
 def test_rr_requires_at_least_two_random_points(tmp_path):
@@ -660,3 +899,42 @@ def test_shape_overlay_rejects_mixed_bins_or_selection():
         shape.validate_shape_overlay_configs(
             [base, dataclasses.replace(base, shape_min_particles=200)]
         )
+
+
+def test_halo_shape_standalone_dry_run_validates_and_exits(monkeypatch, tmp_path):
+    class FakeParser:
+        def add_argument(self, *args, **kwargs):
+            return None
+
+        def parse_args(self):
+            return type(
+                "Args",
+                (),
+                {"dry_run": True, "tensor": "both", "draw_median": False},
+            )()
+
+    config = GlobalConfig(output_root=str(tmp_path), num_files=1, num_workers=1)
+    calls = []
+    monkeypatch.setattr(shape, "setup_common_argparse", lambda description: FakeParser())
+    monkeypatch.setattr(shape, "get_configs_from_args", lambda args: [config])
+
+    import integrity_validation
+
+    monkeypatch.setattr(
+        integrity_validation,
+        "run_integrity_validation",
+        lambda configs: calls.append(configs) or True,
+    )
+    monkeypatch.setattr(
+        shape,
+        "Pool",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("dry-run must exit before creating a worker pool")
+        ),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        shape.main()
+
+    assert exc_info.value.code == 0
+    assert calls == [[config]]

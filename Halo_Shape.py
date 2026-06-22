@@ -69,6 +69,7 @@ def shape_selection_label(config: GlobalConfig) -> str:
 def shape_output_suffix(config: GlobalConfig) -> str:
     return (
         f"_pN{config.shape_min_particles}"
+        f"_pm{numeric_token(config.particle_mass)}"
         f"_step{numeric_token(config.shape_logm_bin_step, min_decimals=2)}"
         f"_min{numeric_token(config.shape_logm_min, min_decimals=1)}"
         f"_max{numeric_token(config.shape_logm_max, min_decimals=1)}"
@@ -408,6 +409,10 @@ def main():
     parser.add_argument("--draw-median", action=argparse.BooleanOptionalAction, default=False, help="Draw median lines in addition to mean lines.")
     args = parser.parse_args()
     configs = get_configs_from_args(args)
+
+    if args.dry_run:
+        from integrity_validation import run_integrity_validation
+        raise SystemExit(0 if run_integrity_validation(configs) else 1)
     
     if not configs:
         print("[오류] 설정된 config가 없습니다.")

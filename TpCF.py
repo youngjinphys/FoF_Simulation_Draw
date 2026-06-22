@@ -16,7 +16,12 @@ import time
 
 # This import must precede NumPy/Matplotlib: it establishes thread limits and
 # a writable MPLCONFIGDIR for standalone imports and multiprocessing workers.
-from pipeline_config import setup_common_argparse, get_configs_from_args, GlobalConfig
+from pipeline_config import (
+    setup_common_argparse,
+    get_configs_from_args,
+    GlobalConfig,
+    numeric_token,
+)
 
 import numpy as np
 import matplotlib
@@ -273,9 +278,11 @@ def compute_dd_cache_entry(
 
 def get_binning(config: GlobalConfig, pbc: bool):
     """
-    PBC 여부에 따라 BIN_EDGES 생성 및 필터링.
-    부동소수점 누적 오차를 방지하기 위해 np.arange 대신 np.logspace를 사용하여 
-    정확하게 일정한 로그 간격을 보장합니다.
+    Build logarithmic bins without exceeding the requested radial range.
+
+    Under PBC, use at most L/2 so every radial shell is fully represented in
+    the minimal-image cube.  Regular log-width bins are followed by one
+    shorter terminal bin when the effective maximum is not step-aligned.
     """
     if not np.isfinite(config.tpcf_r_min) or config.tpcf_r_min <= 0:
         raise ValueError("tpcf_r_min must be finite and > 0")
@@ -288,21 +295,24 @@ def get_binning(config: GlobalConfig, pbc: bool):
     if pbc and config.tpcf_r_min >= config.box_size / 2.0:
         raise ValueError("under PBC, tpcf_r_min must be smaller than box_size / 2")
 
-    num_bins = int(np.ceil((np.log10(config.tpcf_r_max) - np.log10(config.tpcf_r_min)) / config.tpcf_log_bin_step))
-    log_r_max_actual = np.log10(config.tpcf_r_min) + num_bins * config.tpcf_log_bin_step
-    base_edges = np.logspace(np.log10(config.tpcf_r_min), log_r_max_actual, num_bins + 1)
-    
-    if pbc:
-        pbc_max = config.box_size / 2.0
-        edges = base_edges[base_edges <= pbc_max]
-        if len(edges) == 0:
-            edges = np.array([config.tpcf_r_min, pbc_max], dtype=float)
-        elif np.isclose(edges[-1], pbc_max, rtol=1e-12, atol=1e-12):
-            edges[-1] = pbc_max
-        elif edges[-1] < pbc_max:
-            edges = np.append(edges, pbc_max)
+    effective_max = min(
+        config.tpcf_r_max,
+        config.box_size / 2.0 if pbc else config.tpcf_r_max,
+    )
+    log_min = np.log10(config.tpcf_r_min)
+    span_in_bins = (
+        np.log10(effective_max) - log_min
+    ) / config.tpcf_log_bin_step
+    full_bins = int(np.floor(span_in_bins + 1.0e-12))
+    edges = np.logspace(
+        log_min,
+        log_min + full_bins * config.tpcf_log_bin_step,
+        full_bins + 1,
+    )
+    if np.isclose(edges[-1], effective_max, rtol=1e-12, atol=1e-12):
+        edges[-1] = effective_max
     else:
-        edges = base_edges
+        edges = np.append(edges, effective_max)
         
     centers = 10 ** (0.5 * (np.log10(edges[:-1]) + np.log10(edges[1:])))
     return edges, centers
@@ -339,11 +349,16 @@ def tpcf_output_suffix(
     """Encode every selection/binning choice that changes a 2pCF product."""
     mode = "PBC" if pbc else "noPBC"
     estimator_mode = "approxDR" if approx_dr else "exactDR"
+    bin_edges, _ = get_binning(config, pbc)
+    effective_r_min = float(bin_edges[0])
+    effective_r_max = float(bin_edges[-1])
     return (
         f"{mode}_pN{config.min_particles}"
+        f"_L{numeric_token(config.box_size)}_g{config.grid_size}"
         f"_rN{random_n}_seed{config.random_seed}_{estimator_mode}"
-        f"_rmin{config.tpcf_r_min:g}_rmax{config.tpcf_r_max:g}"
-        f"_bin{config.tpcf_log_bin_step:g}"
+        f"_rmin{numeric_token(effective_r_min)}"
+        f"_rmax{numeric_token(effective_r_max)}"
+        f"_bin{numeric_token(config.tpcf_log_bin_step)}"
     )
 
 
@@ -512,10 +527,14 @@ def get_rr_paths(config: GlobalConfig, pbc: bool, random_n: int) -> Tuple[str, s
     base_dir = os.path.join(config.output_root, "shared_random")
     os.makedirs(base_dir, exist_ok=True)
     mode = "PBC" if pbc else "noPBC"
+    bin_edges, _ = get_binning(config, pbc)
+    effective_r_min = float(bin_edges[0])
+    effective_r_max = float(bin_edges[-1])
     key = (
-        f"{mode}_N{random_n}_L{config.box_size:g}_seed{config.random_seed}"
-        f"_r{config.tpcf_r_min:g}-{config.tpcf_r_max:g}"
-        f"_dlog{config.tpcf_log_bin_step:g}"
+        f"{mode}_N{random_n}_L{numeric_token(config.box_size)}"
+        f"_seed{config.random_seed}"
+        f"_r{numeric_token(effective_r_min)}-{numeric_token(effective_r_max)}"
+        f"_dlog{numeric_token(config.tpcf_log_bin_step)}"
     )
     pos_path = os.path.join(base_dir, f"random_points_{key}.npy")
     counts_path = os.path.join(base_dir, f"RR_counts_{key}.npy")

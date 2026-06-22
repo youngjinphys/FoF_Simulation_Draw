@@ -24,7 +24,14 @@ def numeric_token(value: float, min_decimals: int = 0) -> str:
     ``min_decimals`` preserves legacy/readable tokens such as ``0.10`` while
     still retaining additional significant digits when the input needs them.
     """
-    token = format(float(value), ".10g")
+    numeric_value = float(value)
+    token = format(numeric_value, ".10g")
+    if math.isfinite(numeric_value):
+        mantissa, exponent = format(numeric_value, ".9e").split("e")
+        mantissa = mantissa.rstrip("0").rstrip(".")
+        scientific = f"{mantissa}e{int(exponent)}"
+        if len(scientific) < len(token):
+            token = scientific
     if min_decimals > 0 and "e" not in token.lower():
         if "." not in token:
             token += "."
@@ -310,7 +317,16 @@ def setup_common_argparse(description: str) -> argparse.ArgumentParser:
                              "(xx uses lambda/Np, qq uses lambda — box-normalized eigenvalues are dimensionless), "
                              "fixed=constant norm-line-length (equal-length orientation field)")
     parser.add_argument("--norm-line-length", type=float, default=3.0, help="Fixed length in Mpc/h to draw major axis line (used when --line-length-mode fixed).")
-    parser.add_argument("--filament-method", type=str, choices=["MST", "T-web", "all", "none"], default="MST", help="Filament tracing overlaid on the Eulerian slice plots")
+    parser.add_argument(
+        "--filament-method",
+        type=str,
+        choices=["MST", "T-web", "all", "none"],
+        default="MST",
+        help=(
+            "Structure overlay: MST uses each requested tensor's coordinate "
+            "space; T-web applies only to Eulerian (xx) panels"
+        ),
+    )
     parser.add_argument("--filament-mst-dist", type=float, default=-1.0, help="MST max linking distance in Mpc/h; negative = auto (filament-mst-mean-sep-factor x mean halo separation)")
     parser.add_argument("--filament-mst-mean-sep-factor", type=float, default=1.0,
                         help="Mean-separation multiplier for the automatic MST linking distance. "
@@ -320,7 +336,16 @@ def setup_common_argparse(description: str) -> argparse.ArgumentParser:
 
     # two_point_cf.py
     parser.add_argument("--tpcf-r-min", type=float, default=0.5, help="Min separation for 2pCF in Mpc/h")
-    parser.add_argument("--tpcf-r-max", type=float, default=173.3, help="Max separation for 2pCF in Mpc/h")
+    parser.add_argument(
+        "--tpcf-r-max",
+        type=float,
+        default=173.3,
+        help=(
+            "Requested maximum 2pCF separation in Mpc/h. PBC uses the smaller "
+            "of this value and L/2 so spherical shells are complete; the final "
+            "bin may be shorter than tpcf-log-bin-step."
+        ),
+    )
     parser.add_argument("--tpcf-log-bin-step", type=float, default=0.05, help="Log step for 2pCF binning")
 
     # halo_shape.py

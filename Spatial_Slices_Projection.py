@@ -12,8 +12,9 @@ Visual encoding (kept mutually distinguishable on purpose):
                               halos), truncated Greens + log scale — green is
                               absent from RdYlBu_r so the two cannot be
                               confused
-  - T-web nodes (x markers) : PuOr_r by lambda_3 — diverging about 0
-                              (purple = lambda_3 < 0 filament/sheet,
+  - T-web nodes (x markers) : Eulerian panels only; PuOr_r by lambda_3,
+                              diverging about 0
+                              (purple = lambda_3 < 0 filament,
                               orange = lambda_3 > 0 knot). Purple-orange shares
                               no hue with the triaxiality (blue-red) or
                               skeleton (green) maps, so all four stay
@@ -53,21 +54,32 @@ def _numeric_token(value: float) -> str:
     return numeric_token(value)
 
 
-def spatial_output_suffix(config: GlobalConfig) -> str:
-    """Encode settings that change spatial catalog or rendered geometry."""
+def spatial_catalog_suffix(config: GlobalConfig) -> str:
+    """Encode settings that change the MST component catalog values."""
     parts = [
         f"pN{config.slice_min_particles}",
         f"ns{config.num_slices}",
         f"box{_numeric_token(config.box_size)}",
         f"grid{config.grid_size}",
     ]
+    return "_" + "_".join(parts)
+
+
+def spatial_output_suffix(
+    config: GlobalConfig, tensor_type: str | None = None
+) -> str:
+    """Encode settings that change the spatial catalog or rendered geometry."""
+    parts = []
     if config.line_length_mode == "fixed":
         parts.append(f"line-fixed{_numeric_token(config.norm_line_length)}")
     else:
         parts.append("line-uniform")
-    if config.filament_method in {"T-web", "all"}:
+    if (
+        config.filament_method in {"T-web", "all"}
+        and tensor_type != "qq"
+    ):
         parts.append(f"tweb{_numeric_token(config.filament_tweb_th)}")
-    return "_" + "_".join(parts)
+    return spatial_catalog_suffix(config) + "_" + "_".join(parts)
 
 
 # -------------------------------------------------------------------------
@@ -138,7 +150,27 @@ def _projected_major_axis(tensor, idx1, idx2):
     return evecs[:, 1], major_variance
 
 
-def _component_catalog(pos, mst, labels, counts_by_label, box_size, num_slices):
+def _tweb_selection(tide_evals, threshold):
+    """Select finite T-web filament/knot rows and return a safe lambda_3 scale."""
+    tide = np.asarray(tide_evals, dtype=np.float64)
+    if tide.ndim != 2 or tide.shape[1] != 3:
+        raise ValueError(
+            f"tide_evals must have shape (N, 3), got {tide.shape}"
+        )
+
+    finite = np.all(np.isfinite(tide), axis=1)
+    selected = finite & (tide[:, 1] > threshold)
+    l3_values = tide[selected, 2]
+    if len(l3_values) == 0:
+        return selected, 1.0
+
+    l3_max = float(np.percentile(np.abs(l3_values), 95))
+    if l3_max <= 0.0:
+        l3_max = max(abs(float(threshold)), np.finfo(np.float64).eps)
+    return selected, l3_max
+
+
+def _component_catalog(pos, mst, labels, counts_by_label, box_size, num_slices, masses=None):
     """
     Per-component statistics of the MST forest: number of member halos,
     PBC-unwrapped bounding-box extents and diagonal (diameter), how many
@@ -176,13 +208,24 @@ def _component_catalog(pos, mst, labels, counts_by_label, box_size, num_slices):
         ext = pts.max(axis=0) - pts.min(axis=0)
         diam = float(np.linalg.norm(ext))
         spans = [len(np.unique((pos[idx][:, k] // slab_w).astype(int))) for k in range(3)]
+        
+        if masses is not None:
+            comp_masses = masses[idx]
+            mean_m = float(np.mean(comp_masses))
+            max_m = float(np.max(comp_masses))
+            vals, c = np.unique(comp_masses, return_counts=True)
+            mode_m = float(vals[np.argmax(c)])
+        else:
+            mean_m = max_m = mode_m = np.nan
+
         rows.append((int(lab), int(n_nodes), diam, ext[0], ext[1], ext[2],
-                     spans[0], spans[1], spans[2], edge_len[lab]))
+                     spans[0], spans[1], spans[2], edge_len[lab],
+                     mean_m, max_m, mode_m))
     rows.sort(key=lambda r: -r[1])
     return rows
 
 
-def _compute_mst_edges(pos, config, nhalo=None, verbose_label=""):
+def _compute_mst_edges(pos, config, nhalo=None, verbose_label="", masses=None):
     """
     Global (full-realization) MST on the periodic box. Returns
     {th: None | dict(edges=(E,6), sizes=(E,), catalog=list)} where `sizes`
@@ -260,7 +303,7 @@ def _compute_mst_edges(pos, config, nhalo=None, verbose_label=""):
             comp_ids = inside_comp_ids
 
         catalog = _component_catalog(pos, mst, labels, counts_by_label,
-                                     config.box_size, config.num_slices)
+                                     config.box_size, config.num_slices, masses=masses)
         if verbose_label:
             n_iso = int((counts < 3).sum())
             largest = catalog[0][1] if catalog else 0
@@ -324,6 +367,90 @@ def _project_edges(edges, sizes, comp_ids, axis, lo=None, hi=None):
 # -------------------------------------------------------------------------
 # Plotting
 # -------------------------------------------------------------------------
+def plot_filament_mass_statistics(catalog, out_dir, prefix_name, config):
+    """
+    Generate 6 plots for filament mass statistics:
+    - 3 hist2d plots (n_nodes vs mean, max, mode)
+    - 3 PDF plots (1D histograms of mean, max, mode)
+    """
+    if not catalog:
+        return
+    
+    n_nodes = np.array([r[1] for r in catalog])
+    mean_m = np.array([r[10] for r in catalog])
+    max_m = np.array([r[11] for r in catalog])
+    mode_m = np.array([r[12] for r in catalog])
+    
+    # Exclude nans if any
+    valid = ~np.isnan(mean_m)
+    if not np.any(valid):
+        return
+    n_nodes = n_nodes[valid]
+    mean_m = mean_m[valid]
+    max_m = max_m[valid]
+    mode_m = mode_m[valid]
+    
+    # Ensure directory exists
+    os.makedirs(out_dir, exist_ok=True)
+    
+    # 1. 2D Histograms (n_nodes vs mass_stats)
+    # n_nodes is often skewed, use log bins for X if min < max
+    n_min, n_max = max(3, n_nodes.min()), max(3, n_nodes.max())
+    if n_min < n_max:
+        bins_n = np.logspace(np.log10(n_min), np.log10(n_max), min(20, len(np.unique(n_nodes))+1))
+    else:
+        bins_n = 10
+
+    stats = [
+        (mean_m, "Mean Mass", "mean_mass"),
+        (max_m, "Max Mass", "max_mass"),
+        (mode_m, "Mode Mass", "mode_mass")
+    ]
+    
+    for val_m, label_str, file_str in stats:
+        # Hist2D Plot
+        fig, ax = plt.subplots(figsize=(6, 5), constrained_layout=True, facecolor='white')
+        ax.set_facecolor('white')
+        
+        v_min, v_max = val_m.min(), val_m.max()
+        if v_min < v_max and v_min > 0:
+            bins_y = np.logspace(np.log10(v_min), np.log10(v_max), 30)
+        else:
+            bins_y = 30
+            
+        import scipy.stats
+        stat_vals, bin_edges, _ = scipy.stats.binned_statistic(n_nodes, val_m, statistic='mean', bins=bins_n)
+        
+        ax.step(bin_edges, np.append(stat_vals, stat_vals[-1]), where='post', color='steelblue', linewidth=2)
+        ax.fill_between(bin_edges, np.append(stat_vals, stat_vals[-1]), step='post', alpha=0.5, color='steelblue')
+        
+        ax.set_xscale('log')
+        if v_min > 0:
+            ax.set_yscale('log')
+            
+        ax.set_xlabel(r'Filament Node Count ($N_{\rm nodes}$)', color='black')
+        ax.set_ylabel(f'Average {label_str} in Bin [$N_{{\\rm p}}$]', color='black')
+        ax.set_title(f'1D Profile Histogram: {label_str} vs Node Count', color='black')
+        ax.tick_params(colors='black')
+        
+        fig.savefig(os.path.join(out_dir, f"{prefix_name}_profile1d_{file_str}.png"), 
+                    dpi=config.plot_dpi, bbox_inches='tight', facecolor='white')
+        plt.close(fig)
+        
+        # 1D PDF Plot
+        fig, ax = plt.subplots(figsize=(6, 4), constrained_layout=True, facecolor='white')
+        ax.set_facecolor('white')
+        ax.hist(val_m, bins=bins_y, density=True, histtype='stepfilled', alpha=0.7, color='steelblue', edgecolor='black')
+        if v_min > 0:
+            ax.set_xscale('log')
+        ax.set_xlabel(f'Filament {label_str} [$N_{{\\rm p}}$]', color='black')
+        ax.set_ylabel('PDF (Density)', color='black')
+        ax.set_title(f'Distribution of Filament {label_str}', color='black')
+        ax.tick_params(colors='black')
+        
+        fig.savefig(os.path.join(out_dir, f"{prefix_name}_pdf_{file_str}.png"), 
+                    dpi=config.plot_dpi, bbox_inches='tight', facecolor='white')
+        plt.close(fig)
 def make_3panel_plot_scatter(
     scatter_data,
     lines_data,
@@ -448,22 +575,22 @@ def make_3panel_plot_scatter(
 
 def worker_task(data, fn: int, config: GlobalConfig, base_output_dir: str):
     if data is None or len(data) == 0:
-        return False
+        return False, None
     valid_data_all = data
-
-    # Organize outputs into folder based on realization name
-    realization_dir = os.path.join(base_output_dir, f"{config.data_prefix}{fn}")
-    os.makedirs(realization_dir, exist_ok=True)
+    
+    # Organize outputs into folder based on realization name (Disabled per user request)
+    # realization_dir = os.path.join(base_output_dir, f"{config.data_prefix}{fn}")
+    # os.makedirs(realization_dir, exist_ok=True)
 
     mask = valid_data_all.particles >= config.slice_min_particles
     valid_data = valid_data_all[mask]
     num_valid = valid_data.shape[0]
 
     if num_valid == 0:
-        return False
+        return False, None
 
     NUM_SLICES = config.num_slices
-    output_suffix = spatial_output_suffix(config)
+    catalog_suffix = spatial_catalog_suffix(config)
 
     # ---------------------------------------------------------------------
     # Global MST Computation (full 3D realization; slabs only clip display)
@@ -481,30 +608,38 @@ def worker_task(data, fn: int, config: GlobalConfig, base_output_dir: str):
             f_pos_by_tensor[t_type],
             config,
             verbose_label=f"file {fn} {t_type}",
+            masses=valid_data.particles
         )
         for t_type in tensors_to_plot
     }
 
     # Component catalogs to CSV + consistent skeleton color scale per file
     comp_vmax = 4.0
-    csv_header = ("comp_id,n_nodes,diameter_mpc,extent_x,extent_y,extent_z,"
-                  "span_slabs_x,span_slabs_y,span_slabs_z,total_edge_len_mpc")
+    csv_header = (
+        "comp_id,n_nodes,diameter_mpc_per_h,extent_x_mpc_per_h,"
+        "extent_y_mpc_per_h,extent_z_mpc_per_h,span_slabs_x,span_slabs_y,"
+        "span_slabs_z,total_edge_len_mpc_per_h,mean_mass,max_mass,mode_mass"
+    )
     for t_type, mst_dict in mst_edges_by_tensor.items():
         for th, payload in mst_dict.items():
             if payload is None or not payload["catalog"]:
                 continue
             comp_vmax = max(comp_vmax, payload["catalog"][0][1])
-            threshold_token = _numeric_token(th)
-            thr_dir = os.path.join(realization_dir, f"thr_{threshold_token}")
-            os.makedirs(thr_dir, exist_ok=True)
-            csv_name = (
-                f"mst_components_{config.data_prefix}{fn}_{t_type}"
-                f"_th{threshold_token}{output_suffix}.csv"
-            )
-            np.savetxt(os.path.join(thr_dir, csv_name),
-                       np.array(payload["catalog"], dtype=np.float64),
-                       delimiter=",", header=csv_header, comments="",
-                       fmt=["%d", "%d", "%.3f", "%.3f", "%.3f", "%.3f", "%d", "%d", "%d", "%.3f"])
+            
+            # (Disabled per user request: 파일이 너무 많이 생성되는 것을 방지하기 위해 개별 파일 CSV 저장을 끕니다)
+            # thr_dir = os.path.join(realization_dir, f"thr_{_numeric_token(th)}")
+            # os.makedirs(thr_dir, exist_ok=True)
+            # 
+            # threshold_token = _numeric_token(th)
+            # csv_name = (
+            #     f"mst_components_{config.data_prefix}{fn}_{t_type}"
+            #     f"_th{threshold_token}{catalog_suffix}.csv"
+            # )
+            # csv_header = "label,n_nodes,vol_vx,span_x,span_y,span_z,len_MST,len_MST_max,len_MST_mode,mean_mass,max_mass,mode_mass"
+            # np.savetxt(os.path.join(thr_dir, csv_name),
+            #            np.array(payload["catalog"], dtype=np.float64),
+            #            delimiter=",", header=csv_header, comments="",
+            #            fmt=["%d", "%d", "%.3f", "%.3f", "%.3f", "%.3f", "%d", "%d", "%d", "%.3f", "%.3f", "%.3f", "%.3f"])
 
     # ---------------------------------------------------------------------
     # Per-halo geometry is slice-independent: compute once, reuse across slices.
@@ -522,12 +657,10 @@ def worker_task(data, fn: int, config: GlobalConfig, base_output_dir: str):
         triax_qq_all = valid_qq_all = qq_mats = None
     particles_all = valid_data.particles.astype(np.float64)
 
-    if config.filament_method in ["T-web", "all"]:
+    if want_xx and config.filament_method in ["T-web", "all"]:
         tide_evals = valid_data.lambda_tide_catalog
         th_tweb = config.filament_tweb_th
-        is_tweb_node = (tide_evals[:, 1] > th_tweb)
-        valid_l3 = tide_evals[is_tweb_node, 2]
-        l3_max = np.percentile(np.abs(valid_l3), 95) if len(valid_l3) > 0 else 1.0
+        is_tweb_node, l3_max = _tweb_selection(tide_evals, th_tweb)
     else:
         tide_evals = np.zeros((num_valid, 3))
         is_tweb_node = np.zeros(num_valid, dtype=bool)
@@ -613,13 +746,18 @@ def worker_task(data, fn: int, config: GlobalConfig, base_output_dir: str):
 
         for t_type in tensors_to_plot:
             mst_dict = mst_edges_by_tensor[t_type]
+            has_tweb = (
+                t_type == "xx"
+                and config.filament_method in ["T-web", "all"]
+            )
+            output_suffix = spatial_output_suffix(config, t_type)
             for mst_th, payload in mst_dict.items():
                 fil_suffix = ""
                 fil_title_parts = []
                 if payload is not None:
                     fil_title_parts.append(f"MST thr={mst_th:.2f}")
                     fil_suffix += f"_Filament_MST_thr{_numeric_token(mst_th)}"
-                if config.filament_method in ["T-web", "all"]:
+                if has_tweb:
                     fil_title_parts.append("T-web")
                     fil_suffix += "_Tweb"
                 current_fil_title = f" ({', '.join(fil_title_parts)})" if fil_title_parts else ""
@@ -639,7 +777,7 @@ def worker_task(data, fn: int, config: GlobalConfig, base_output_dir: str):
                      panel_meta[ax_i][2], counts[t_type][ax_i])
                     for ax_i in range(3)
                 ]
-                nodes = fil_nodes if t_type == "xx" else [[], [], []]
+                nodes = fil_nodes if has_tweb else [[], [], []]
                 thr_dir = os.path.join(
                     realization_dir, f"thr_{_numeric_token(mst_th)}"
                 )
@@ -664,19 +802,21 @@ def worker_task(data, fn: int, config: GlobalConfig, base_output_dir: str):
                 )
 
     # Per-slab views (global MST clipped to each slab)
-    for col in range(NUM_SLICES):
-        t0 = time.time()
-        bounds = _slice_physical_bounds(config, col)
-        render_views(bounds, f"slices_slice{col+1}of{NUM_SLICES}", f"Slice {col+1}/{NUM_SLICES}")
-        print(f"File {fn} Slice {col+1}: done in {time.time() - t0:.1f}s.", flush=True)
-
-    # With one slice, that slab already is [0, L] and is exactly the full-box
-    # view. Avoid writing a second set of pixel-identical products.
-    if NUM_SLICES != 1:
-        t0 = time.time()
-        render_views((0.0, config.box_size), "fullbox", "Full box")
-        print(f"File {fn} Full box: done in {time.time() - t0:.1f}s.", flush=True)
-    return True
+    # Disabled per user request (슬라이스 그래프 그리지 않음)
+    # if config.num_slices > 0:
+    #     for col in range(config.num_slices):
+    #         t0 = time.time()
+    #         bounds = _slice_physical_bounds(config, col)
+    #         render_views(bounds, f"slices_slice{col+1}of{config.num_slices}", f"Slice {col+1}/{config.num_slices}")
+    #         print(f"File {fn} Slice {col+1}: done in {time.time() - t0:.1f}s.", flush=True)
+    #
+    #     if config.num_slices != 1:
+    #         t0 = time.time()
+    #         render_views((0.0, config.box_size), "fullbox", "Full box")
+    #         print(f"File {fn} Full box: done in {time.time() - t0:.1f}s.", flush=True)
+            
+    # Return the extracted catalogs for global accumulation
+    return True, mst_edges_by_tensor
 
 # -------------------------------------------------------------------------
 # Main Execution
@@ -716,8 +856,35 @@ def main():
     with Pool(config.num_workers) as pool:
         results = pool.map(process_single_file_helper, tasks)
 
-    n_done = sum(1 for r in results if r)
-    print(f"All slices processed ({n_done}/{len(results)} files produced output).")
+    n_done = 0
+    global_catalog = {}
+    
+    for res in results:
+        if isinstance(res, tuple) and res[0]:
+            n_done += 1
+            mst_edges_by_tensor = res[1]
+            for t_type, mst_dict in mst_edges_by_tensor.items():
+                if t_type not in global_catalog:
+                    global_catalog[t_type] = {}
+                for th, payload in mst_dict.items():
+                    if payload is None or not payload["catalog"]:
+                        continue
+                    if th not in global_catalog[t_type]:
+                        global_catalog[t_type][th] = []
+                    global_catalog[t_type][th].extend(payload["catalog"])
+                    
+    # Generate accumulated statistics plots
+    catalog_suffix = spatial_catalog_suffix(config)
+    print("Generating accumulated MST mass statistics plots...")
+    for t_type, mst_dict in global_catalog.items():
+        for th, catalog in mst_dict.items():
+            if not catalog: continue
+            threshold_token = _numeric_token(th)
+            prefix_name = f"mst_stats_accumulated_{t_type}_th{threshold_token}{catalog_suffix}"
+            # save the accumulated plots at the root of output_dir
+            plot_filament_mass_statistics(catalog, output_dir, prefix_name, config)
+
+    print(f"All files processed ({n_done}/{len(results)} files produced output).")
     print(f"Standalone execution completed in {time.time() - t0:.1f}s.")
 
 
