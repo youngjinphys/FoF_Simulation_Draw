@@ -89,9 +89,6 @@ class GlobalConfig:
     
     # Spatial Slices / Tensor Options
     tensor_type: str = "xx"
-    # 장축 선 길이 모드: "uniform"=물리 크기(균일 타원체 실루엣 장축 = 2*sqrt(5)*sigma_proj, Mpc/h),
-    # "fixed"=norm_line_length 고정 길이(등길이 방향장 — 정렬 관찰용)
-    # ("rms" 모드는 uniform의 전역 상수배(÷√5)라 정보 가치가 없어 제거됨)
     line_length_mode: str = "uniform"
     norm_line_length: float = 3.0
     filament_method: str = "MST"  # "MST", "T-web", "all", or "none"

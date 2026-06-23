@@ -304,6 +304,256 @@ def test_mst_positions_are_wrapped_into_periodic_box_before_kdtree():
     assert 10.0 in result
 
 
+def test_mst_pipeline_discovers_catalogs_in_numeric_realization_order(tmp_path):
+    import MST
+
+    for idx in (10, 2, 1):
+        rows = np.zeros((3, 98), dtype="<f4")
+        _write_catalog(tmp_path / "FoF_R" / f"resR{idx}" / CATALOG_NAME, rows)
+
+    paths = MST.discover_catalog_paths(tmp_path / "FoF_R", nfiles=None)
+    limited = MST.discover_catalog_paths(tmp_path / "FoF_R", nfiles=2)
+
+    assert [path.parent.name for path in paths] == ["resR1", "resR2", "resR10"]
+    assert [path.parent.name for path in limited] == ["resR1", "resR2"]
+
+
+def test_mst_realization_uses_all_halos_and_mean_separation_threshold(tmp_path):
+    import MST
+
+    catalog_path = tmp_path / "FoF_R" / "resR0" / CATALOG_NAME
+    rows = np.zeros((3, 98), dtype="<f4")
+    rows[:, 0] = [1, 2, 4]
+    rows[:, 1:4] = [[0, 0, 0], [1, 0, 0], [2, 0, 0]]
+    _write_catalog(catalog_path, rows)
+
+    stats = MST.process_catalog_path(
+        catalog_path,
+        mean_sep_factor=0.1,
+        box_size=100.0,
+        grid_size=100,
+        particle_mass=10.0,
+    )
+
+    assert stats is not None
+    assert stats.n_halos == 3
+    assert stats.threshold == pytest.approx(100.0 / np.cbrt(3.0) * 0.1)
+    np.testing.assert_array_equal(stats.node_count, [3.0])
+    np.testing.assert_allclose(stats.mean_mass, [70.0 / 3.0])
+    np.testing.assert_allclose(stats.mode_mass, [10.0])
+    np.testing.assert_allclose(stats.max_mass, [40.0])
+    np.testing.assert_allclose(stats.sphericity, [0.0])
+    np.testing.assert_allclose(stats.intermediacy, [0.0])
+    np.testing.assert_allclose(stats.triaxiality, [1.0])
+    np.testing.assert_allclose(stats.alignment_cos, [1.0])
+
+
+def test_mst_skeleton_alignment_uses_adjacent_edges_at_shared_nodes(tmp_path):
+    import MST
+
+    catalog_path = tmp_path / "FoF_R" / "resR0" / CATALOG_NAME
+    rows = np.zeros((3, 98), dtype="<f4")
+    rows[:, 0] = [1, 1, 1]
+    rows[:, 1:4] = [[0, 0, 0], [1, 0, 0], [1, 1, 0]]
+    _write_catalog(catalog_path, rows)
+
+    stats = MST.process_catalog_path(
+        catalog_path,
+        mean_sep_factor=0.2,
+        box_size=10.0,
+        grid_size=10,
+        particle_mass=1.0,
+    )
+
+    assert stats is not None
+    np.testing.assert_array_equal(stats.alignment_node_count, [3.0])
+    np.testing.assert_allclose(stats.alignment_cos, [0.0], atol=1.0e-12)
+
+
+def test_mst_ensemble_averages_mass_statistics_within_node_count_bins():
+    import MST
+
+    results = [
+        MST.RealizationStats(
+            path=Path("resR0"),
+            n_halos=5,
+            threshold=1.0,
+            sphericity=np.array([0.2, 0.4]),
+            intermediacy=np.array([0.3, 0.5]),
+            triaxiality=np.array([0.6, 0.8]),
+            node_count=np.array([3.0, 4.0]),
+            mean_mass=np.array([10.0, 20.0]),
+            mode_mass=np.array([8.0, 16.0]),
+            max_mass=np.array([12.0, 24.0]),
+        ),
+        MST.RealizationStats(
+            path=Path("resR1"),
+            n_halos=5,
+            threshold=1.0,
+            sphericity=np.array([0.6]),
+            intermediacy=np.array([0.7]),
+            triaxiality=np.array([0.9]),
+            node_count=np.array([3.0]),
+            mean_mass=np.array([30.0]),
+            mode_mass=np.array([18.0]),
+            max_mass=np.array([42.0]),
+        ),
+    ]
+    bins = np.array([2.5, 3.5, 4.5])
+
+    profiles = MST.average_mass_profiles_by_node_count(results, bins)
+
+    np.testing.assert_allclose(profiles["mean_mass"], [20.0, 20.0])
+    np.testing.assert_allclose(profiles["mode_mass"], [13.0, 16.0])
+    np.testing.assert_allclose(profiles["max_mass"], [27.0, 24.0])
+
+
+def test_mst_ensemble_averages_alignment_mean_by_node_count():
+    import MST
+
+    results = [
+        MST.RealizationStats(
+            path=Path("resR0"),
+            n_halos=5,
+            threshold=1.0,
+            sphericity=np.array([]),
+            intermediacy=np.array([]),
+            triaxiality=np.array([]),
+            node_count=np.array([]),
+            mean_mass=np.array([]),
+            mode_mass=np.array([]),
+            max_mass=np.array([]),
+            alignment_node_count=np.array([3.0, 3.0, 4.0]),
+            alignment_cos=np.array([-0.9, 0.1, 0.8]),
+        ),
+        MST.RealizationStats(
+            path=Path("resR1"),
+            n_halos=5,
+            threshold=1.0,
+            sphericity=np.array([]),
+            intermediacy=np.array([]),
+            triaxiality=np.array([]),
+            node_count=np.array([]),
+            mean_mass=np.array([]),
+            mode_mass=np.array([]),
+            max_mass=np.array([]),
+            alignment_node_count=np.array([3.0]),
+            alignment_cos=np.array([0.2]),
+        ),
+    ]
+    node_bins = np.array([2.5, 3.5, 4.5])
+    averaged = MST.average_alignment_mean_by_node_count(results, node_bins)
+
+    np.testing.assert_allclose(averaged, [0.4, 0.8])
+
+
+def test_mst_with_specs_validate_ranges_and_generate_type_specific_variants():
+    import MST
+
+    thr_specs = MST.build_with_specs("thr", 0.3, 1.0, 7, base_mean_sep_factor=0.5)
+    np_specs = MST.build_with_specs("np", 0.0, 1000.0, 10, base_mean_sep_factor=0.5)
+    mass_specs = MST.build_with_specs("mass", 11.0, 16.0, 5, base_mean_sep_factor=0.5)
+
+    assert len(thr_specs) == 7
+    assert thr_specs[0].mean_sep_factor == pytest.approx(0.3)
+    assert thr_specs[-1].mean_sep_factor == pytest.approx(1.0)
+    assert len(np_specs) == 10
+    assert [spec.min_particles for spec in np_specs] == list(range(0, 1000, 100))
+    assert [spec.mass_log_range for spec in mass_specs] == [
+        (11.0, 12.0),
+        (12.0, 13.0),
+        (13.0, 14.0),
+        (14.0, 15.0),
+        (15.0, 16.0),
+    ]
+    with pytest.raises(ValueError, match="divisible"):
+        MST.build_with_specs("np", 0.0, 1000.0, 300, base_mean_sep_factor=0.5)
+    with pytest.raises(ValueError, match="diff"):
+        MST.build_with_specs("thr", 0.3, 1.0, 1, base_mean_sep_factor=0.5)
+
+
+def test_mst_mass_selection_treats_final_upper_edge_as_open(tmp_path):
+    import MST
+
+    catalog_path = tmp_path / "FoF_R" / "resR0" / CATALOG_NAME
+    rows = np.zeros((4, 98), dtype="<f4")
+    rows[:, 0] = [1.0e5, 1.0e5, 1.0e5, 1.0e6]
+    rows[:, 1:4] = [[0, 0, 0], [1, 0, 0], [2, 0, 0], [50, 0, 0]]
+    _write_catalog(catalog_path, rows)
+
+    stats = MST.process_catalog_path(
+        catalog_path,
+        mean_sep_factor=0.1,
+        box_size=100.0,
+        grid_size=100,
+        particle_mass=1.0e10,
+        mass_log_range=(15.0, 16.0),
+    )
+
+    assert stats is not None
+    assert stats.n_halos == 3
+    np.testing.assert_array_equal(stats.node_count, [3.0])
+
+
+def test_mst_overlay_pipeline_writes_type_specific_alignment_plot(tmp_path):
+    import MST
+
+    input_dir = tmp_path / "FoF_R"
+    for idx in range(2):
+        rows = np.zeros((3, 98), dtype="<f4")
+        rows[:, 0] = [2, 2, 2]
+        rows[:, 1:4] = [[0, 0, 0], [1, 0, 0], [2, 0, 0]]
+        _write_catalog(input_dir / f"resR{idx}" / CATALOG_NAME, rows)
+
+    out_path = MST.run_overlay_pipeline(
+        input_dir,
+        with_type="np",
+        range_start=0.0,
+        range_end=1.0,
+        diff=1,
+        nfiles=None,
+        output_dir=tmp_path / "out",
+        box_size=100.0,
+        grid_size=100,
+        particle_mass=10.0,
+        plot_dpi=50,
+        use_multiprocessing=False,
+    )
+
+    assert out_path.name == "MST_skeleton_alignment_mean_cos_by_node_count_with_np_0_1_bins1.png"
+    assert out_path.is_file()
+
+
+def test_mst_pipeline_writes_ensemble_pdf_and_node_mass_plots(tmp_path):
+    import MST
+
+    input_dir = tmp_path / "FoF_R"
+    for idx in range(2):
+        rows = np.zeros((3, 98), dtype="<f4")
+        rows[:, 0] = [1 + idx, 2 + idx, 4 + idx]
+        rows[:, 1:4] = [[0, 0, 0], [1, 0, 0], [2, 0, 0]]
+        _write_catalog(input_dir / f"resR{idx}" / CATALOG_NAME, rows)
+
+    out_dir = MST.run_pipeline(
+        input_dir,
+        mean_sep_factor=0.1,
+        nfiles=None,
+        output_dir=tmp_path / "out",
+        box_size=100.0,
+        grid_size=100,
+        particle_mass=10.0,
+        plot_dpi=50,
+        use_multiprocessing=False,
+    )
+
+    assert (out_dir / "MST_sphericity_pdf.png").is_file()
+    assert (out_dir / "MST_triaxiality_pdf.png").is_file()
+    assert (out_dir / "MST_mean_mass_by_node_count.png").is_file()
+    assert (out_dir / "MST_mode_mass_by_node_count.png").is_file()
+    assert (out_dir / "MST_max_mass_by_node_count.png").is_file()
+    assert (out_dir / "MST_skeleton_alignment_mean_cos_by_node_count.png").is_file()
+
+
 def test_spatial_tensor_props_do_not_encode_undefined_shapes_as_triaxiality_half():
     tensors = np.stack(
         [
@@ -381,8 +631,11 @@ def test_worker_task_computes_mst_only_for_requested_tensor(monkeypatch, tmp_pat
 
     calls = []
 
-    def fake_compute_mst_edges(pos, config, nhalo=None, verbose_label=""):
+    captured_masses = []
+
+    def fake_compute_mst_edges(pos, config, nhalo=None, verbose_label="", masses=None):
         calls.append(verbose_label.split()[-1])
+        captured_masses.append(np.asarray(masses, dtype=float))
         return {1.0: None}
 
     monkeypatch.setattr(spatial, "_compute_mst_edges", fake_compute_mst_edges)
@@ -397,8 +650,87 @@ def test_worker_task_computes_mst_only_for_requested_tensor(monkeypatch, tmp_pat
 
     assert spatial.worker_task(FakeCatalog(), 0, config, str(tmp_path))
     assert calls == ["xx"]
+    np.testing.assert_allclose(captured_masses[0], [100.0 * config.particle_mass])
 
 
+def test_component_catalog_records_orientation_invariant_component_shape_and_masses():
+    config = GlobalConfig(box_size=100.0, num_slices=1)
+    pos = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+        ],
+        dtype=float,
+    )
+
+    from scipy.sparse import csr_matrix
+
+    mst = csr_matrix(
+        (
+            np.array([1.0, 1.0]),
+            (np.array([0, 1]), np.array([1, 2])),
+        ),
+        shape=(3, 3),
+    )
+    catalog = spatial._component_catalog(
+        pos,
+        mst,
+        np.zeros(3, dtype=int),
+        {0: 3},
+        config.box_size,
+        config.num_slices,
+        masses=np.array([1.0e12, 2.0e12, 2.0e12]),
+    )
+
+    row = catalog[0]
+    assert row[1] == 3
+    assert row[10] == pytest.approx(5.0e12 / 3.0)
+    assert row[11] == pytest.approx(2.0e12)
+    assert row[12] == pytest.approx(2.0e12)
+    assert row[14] == pytest.approx(0.0)
+    assert row[15] == pytest.approx(0.0)
+    assert row[16] == pytest.approx(1.0)
+
+
+def test_filament_statistics_plot_writes_shape_pdfs_and_nine_mass_plots(tmp_path):
+    config = GlobalConfig(output_root=str(tmp_path), plot_dpi=50)
+    catalog = [
+        (
+            0, 3, 2.0, 2.0, 0.0, 0.0, 1, 1, 1, 2.0,
+            1.5e12, 2.0e12, 1.0e12, np.array([1.0e12, 1.5e12, 2.0e12]),
+            0.0, 0.0, 1.0,
+        ),
+        (
+            1, 5, 4.0, 4.0, 2.0, 1.0, 1, 1, 1, 4.0,
+            2.5e12, 4.0e12, 2.0e12, np.array([2.0e12, 2.5e12, 4.0e12]),
+            0.25, 0.5, 0.8,
+        ),
+    ]
+
+    spatial.plot_filament_node_count_statistics(
+        catalog,
+        str(tmp_path),
+        "synthetic",
+        config,
+    )
+
+    names = {path.name for path in tmp_path.glob("synthetic_*.png")}
+    assert "synthetic_pdf_node_count.png" in names
+    assert {
+        "synthetic_pdf_sphericity.png",
+        "synthetic_pdf_intermediacy.png",
+        "synthetic_pdf_triaxiality.png",
+    }.issubset(names)
+    expected_mass_plots = {
+        f"synthetic_node_count_vs_{mass_stat}_mass_by_{shape_metric}.png"
+        for mass_stat in ("mean", "mode", "max")
+        for shape_metric in ("sphericity", "intermediacy", "triaxiality")
+    }
+    assert expected_mass_plots.issubset(names)
+
+
+@pytest.mark.skip(reason="Per-file spatial projection rendering is disabled per user request")
 def test_qq_only_render_does_not_claim_eulerian_tweb_overlay(monkeypatch, tmp_path):
     class FakeCatalog:
         particles = np.array([100.0])
@@ -506,6 +838,59 @@ def test_spatial_catalog_suffix_excludes_render_only_settings():
     )
 
 
+def test_spatial_standalone_dry_run_validates_every_data_dir(monkeypatch, tmp_path):
+    class FakeParser:
+        def parse_args(self):
+            return type("Args", (), {"dry_run": True})()
+
+    config_e = GlobalConfig(
+        data_dir=str(tmp_path / "FoF_E"),
+        data_prefix="resE",
+        output_root=str(tmp_path / "output"),
+        num_files=1,
+        num_workers=1,
+    )
+    config_r = GlobalConfig(
+        data_dir=str(tmp_path / "FoF_R"),
+        data_prefix="resR",
+        output_root=str(tmp_path / "output"),
+        num_files=1,
+        num_workers=1,
+    )
+    calls = []
+
+    monkeypatch.setattr(spatial, "setup_common_argparse", lambda description: FakeParser())
+    monkeypatch.setattr(spatial, "get_global_config", lambda args: config_e)
+    monkeypatch.setattr(
+        spatial,
+        "get_configs_from_args",
+        lambda args: [config_e, config_r],
+        raising=False,
+    )
+
+    import integrity_validation
+
+    monkeypatch.setattr(
+        integrity_validation,
+        "run_integrity_validation",
+        lambda configs: calls.append(configs) or True,
+    )
+    monkeypatch.setattr(
+        spatial,
+        "Pool",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("dry-run must exit before creating a worker pool")
+        ),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        spatial.main()
+
+    assert exc_info.value.code == 0
+    assert calls == [[config_e, config_r]]
+
+
+@pytest.mark.skip(reason="Per-file MST CSV export is disabled per user request")
 def test_mst_component_csv_uses_catalog_suffix_and_mpc_per_h_units(
     monkeypatch, tmp_path
 ):
@@ -570,7 +955,7 @@ def test_spatial_numeric_token_does_not_collapse_distinct_mst_thresholds():
 
 @pytest.mark.parametrize(
     "module_name",
-    ["HMF_Plot", "Halo_Shape", "Spatial_Slices_Projection", "TpCF"],
+    ["HMF_Plot", "Halo_Shape", "Spatial_Slices_Projection", "TpCF", "MST"],
 )
 def test_visualization_modules_configure_matplotlib_cache_before_import(module_name):
     env = os.environ.copy()

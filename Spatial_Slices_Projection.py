@@ -29,6 +29,7 @@ from multiprocessing import Pool
 from pipeline_config import (
     setup_common_argparse,
     get_global_config,
+    get_configs_from_args,
     GlobalConfig,
     numeric_token,
 )
@@ -47,6 +48,15 @@ from matplotlib.colors import LinearSegmentedColormap, LogNorm
 CMAP_SKELETON = LinearSegmentedColormap.from_list(
     "skeleton_greens", plt.cm.Greens(np.linspace(0.35, 0.9, 256)))
 MAJOR_AXIS_LINE_COLOR = "black"  # deliberately outside every colorbar
+
+COMP_N_NODES = 1
+COMP_MEAN_MASS = 10
+COMP_MAX_MASS = 11
+COMP_MODE_MASS = 12
+COMP_MEMBER_MASSES = 13
+COMP_SPHERICITY = 14
+COMP_INTERMEDIACY = 15
+COMP_TRIAXIALITY = 16
 
 
 def _numeric_token(value: float) -> str:
@@ -170,6 +180,46 @@ def _tweb_selection(tide_evals, threshold):
     return selected, l3_max
 
 
+def _component_shape_ratios(points):
+    """
+    Orientation-invariant component shape from unwrapped member positions.
+
+    The ratios follow the halo-shape convention: S=c/a, Q=b/a, and
+    T=(a^2-b^2)/(a^2-c^2). Degenerate filament-like components are retained
+    when their largest variance is resolved; exactly isotropic T is undefined.
+    """
+    pts = np.asarray(points, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 3 or len(pts) < 3:
+        return np.nan, np.nan, np.nan
+
+    centered = pts - np.mean(pts, axis=0)
+    moment = centered.T @ centered / float(len(centered))
+    moment = 0.5 * (moment + moment.T)
+    if not np.all(np.isfinite(moment)):
+        return np.nan, np.nan, np.nan
+
+    try:
+        evals = np.linalg.eigvalsh(moment)
+    except np.linalg.LinAlgError:
+        return np.nan, np.nan, np.nan
+
+    if not np.all(np.isfinite(evals)):
+        return np.nan, np.nan, np.nan
+    scale = max(abs(float(evals[-1])), 1.0)
+    tol = 64.0 * np.finfo(np.float64).eps * scale
+    if np.any(evals < -tol) or evals[-1] <= tol:
+        return np.nan, np.nan, np.nan
+
+    minor2, inter2, major2 = np.maximum(evals, 0.0)
+    sphericity = float(np.sqrt(minor2 / major2))
+    intermediacy = float(np.sqrt(inter2 / major2))
+    denom = major2 - minor2
+    triaxiality = np.nan
+    if denom > tol:
+        triaxiality = float(np.clip((major2 - inter2) / denom, 0.0, 1.0))
+    return sphericity, intermediacy, triaxiality
+
+
 def _component_catalog(pos, mst, labels, counts_by_label, box_size, num_slices, masses=None):
     """
     Per-component statistics of the MST forest: number of member halos,
@@ -207,20 +257,26 @@ def _component_catalog(pos, mst, labels, counts_by_label, box_size, num_slices, 
         pts = np.array(list(unwrapped.values()))
         ext = pts.max(axis=0) - pts.min(axis=0)
         diam = float(np.linalg.norm(ext))
+        shape_s, shape_q, shape_t = _component_shape_ratios(pts)
         spans = [len(np.unique((pos[idx][:, k] // slab_w).astype(int))) for k in range(3)]
         
         if masses is not None:
-            comp_masses = masses[idx]
+            comp_masses = np.asarray(masses[idx], dtype=np.float32)
             mean_m = float(np.mean(comp_masses))
             max_m = float(np.max(comp_masses))
             vals, c = np.unique(comp_masses, return_counts=True)
             mode_m = float(vals[np.argmax(c)])
         else:
+            comp_masses = np.empty(0, dtype=np.float32)
             mean_m = max_m = mode_m = np.nan
 
+        # comp_masses keeps every member-halo mass so downstream statistics can
+        # pool individual halos across filaments/realisations, not just
+        # per-filament aggregates.
         rows.append((int(lab), int(n_nodes), diam, ext[0], ext[1], ext[2],
                      spans[0], spans[1], spans[2], edge_len[lab],
-                     mean_m, max_m, mode_m))
+                     mean_m, max_m, mode_m, comp_masses,
+                     shape_s, shape_q, shape_t))
     rows.sort(key=lambda r: -r[1])
     return rows
 
@@ -367,90 +423,174 @@ def _project_edges(edges, sizes, comp_ids, axis, lo=None, hi=None):
 # -------------------------------------------------------------------------
 # Plotting
 # -------------------------------------------------------------------------
-def plot_filament_mass_statistics(catalog, out_dir, prefix_name, config):
+def plot_filament_node_count_statistics(catalog, out_dir, prefix_name, config):
     """
-    Generate 6 plots for filament mass statistics:
-    - 3 hist2d plots (n_nodes vs mean, max, mode)
-    - 3 PDF plots (1D histograms of mean, max, mode)
+    MST filament component statistics, pooled over all realisations.
+
+    Outputs:
+      - node-count PDF
+      - component-shape PDFs with PDF on Y and S/Q/T on X
+      - node-count versus member-halo mass statistic scatter plots, colored by
+        S/Q/T (3 mass statistics x 3 shape metrics)
     """
     if not catalog:
         return
-    
-    n_nodes = np.array([r[1] for r in catalog])
-    mean_m = np.array([r[10] for r in catalog])
-    max_m = np.array([r[11] for r in catalog])
-    mode_m = np.array([r[12] for r in catalog])
-    
-    # Exclude nans if any
-    valid = ~np.isnan(mean_m)
-    if not np.any(valid):
-        return
-    n_nodes = n_nodes[valid]
-    mean_m = mean_m[valid]
-    max_m = max_m[valid]
-    mode_m = mode_m[valid]
-    
-    # Ensure directory exists
-    os.makedirs(out_dir, exist_ok=True)
-    
-    # 1. 2D Histograms (n_nodes vs mass_stats)
-    # n_nodes is often skewed, use log bins for X if min < max
-    n_min, n_max = max(3, n_nodes.min()), max(3, n_nodes.max())
-    if n_min < n_max:
-        bins_n = np.logspace(np.log10(n_min), np.log10(n_max), min(20, len(np.unique(n_nodes))+1))
-    else:
-        bins_n = 10
 
-    stats = [
-        (mean_m, "Mean Mass", "mean_mass"),
-        (max_m, "Max Mass", "max_mass"),
-        (mode_m, "Mode Mass", "mode_mass")
-    ]
+    import os
+    import numpy as np
+    import matplotlib.pyplot as plt
+
+    def catalog_values(index):
+        vals = []
+        for row in catalog:
+            if len(row) > index:
+                vals.append(row[index])
+            else:
+                vals.append(np.nan)
+        return np.asarray(vals, dtype=np.float64)
+
+    def finite_mask(*arrays):
+        mask = np.ones(len(arrays[0]), dtype=bool)
+        for arr in arrays:
+            mask &= np.isfinite(arr)
+        return mask
+
+    n_nodes_all = catalog_values(COMP_N_NODES)
+    if n_nodes_all.size == 0:
+        return
+
+    os.makedirs(out_dir, exist_ok=True)
+    cut = config.slice_min_particles
+    sel_label = "all halos" if cut <= 0 else rf"$N_p \geq {cut}$"
+
+    n_min = max(3, int(np.min(n_nodes_all)))
+    n_max = int(np.max(n_nodes_all))
     
-    for val_m, label_str, file_str in stats:
-        # Hist2D Plot
-        fig, ax = plt.subplots(figsize=(6, 5), constrained_layout=True, facecolor='white')
-        ax.set_facecolor('white')
-        
-        v_min, v_max = val_m.min(), val_m.max()
-        if v_min < v_max and v_min > 0:
-            bins_y = np.logspace(np.log10(v_min), np.log10(v_max), 30)
-        else:
-            bins_y = 30
-            
-        import scipy.stats
-        stat_vals, bin_edges, _ = scipy.stats.binned_statistic(n_nodes, val_m, statistic='mean', bins=bins_n)
-        
-        ax.step(bin_edges, np.append(stat_vals, stat_vals[-1]), where='post', color='steelblue', linewidth=2)
-        ax.fill_between(bin_edges, np.append(stat_vals, stat_vals[-1]), step='post', alpha=0.5, color='steelblue')
-        
-        ax.set_xscale('log')
-        if v_min > 0:
-            ax.set_yscale('log')
-            
-        ax.set_xlabel(r'Filament Node Count ($N_{\rm nodes}$)', color='black')
-        ax.set_ylabel(f'Average {label_str} in Bin [$N_{{\\rm p}}$]', color='black')
-        ax.set_title(f'1D Profile Histogram: {label_str} vs Node Count', color='black')
-        ax.tick_params(colors='black')
-        
-        fig.savefig(os.path.join(out_dir, f"{prefix_name}_profile1d_{file_str}.png"), 
-                    dpi=config.plot_dpi, bbox_inches='tight', facecolor='white')
+    if n_max <= n_min:
+        bins = np.array([n_min - 0.5, n_min + 0.5])
+        log_scale = False
+    else:
+        nbins = min(40, n_max - n_min + 1)
+        bins = np.logspace(np.log10(n_min), np.log10(n_max), nbins)
+        log_scale = True
+
+    fig, ax = plt.subplots(figsize=(7, 5), constrained_layout=True, facecolor="white")
+    ax.set_facecolor("white")
+
+    ax.hist(n_nodes_all, bins=bins, density=True, histtype="step",
+            color="steelblue", linewidth=2)
+    
+    if log_scale:
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+
+    ax.set_xlabel(r"Filament node count $N_{\rm nodes}$", color="black")
+    ax.set_ylabel("PDF (density)", color="black")
+    ax.set_title("Probability Density of Filament Node Count", color="black")
+    ax.tick_params(colors="black")
+    
+    fig.suptitle(f"Pooled over all realisations ({sel_label})", fontsize=11, color="black")
+    
+    fig.savefig(os.path.join(out_dir, f"{prefix_name}_pdf_node_count.png"),
+                dpi=config.plot_dpi, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+
+    shape_specs = [
+        (
+            "sphericity",
+            COMP_SPHERICITY,
+            "Sphericity",
+            r"$S = c/a$",
+        ),
+        (
+            "intermediacy",
+            COMP_INTERMEDIACY,
+            "Intermediacy",
+            r"$Q = b/a$",
+        ),
+        (
+            "triaxiality",
+            COMP_TRIAXIALITY,
+            "Triaxiality",
+            r"$T = (a^2-b^2)/(a^2-c^2)$",
+        ),
+    ]
+    mass_specs = [
+        ("mean", COMP_MEAN_MASS, "Arithmetic mean"),
+        ("mode", COMP_MODE_MASS, "Mode"),
+        ("max", COMP_MAX_MASS, "Maximum"),
+    ]
+    shape_bins = np.linspace(0.0, 1.0, 31)
+
+    for file_token, index, title_name, xlabel in shape_specs:
+        vals = catalog_values(index)
+        mask = finite_mask(vals) & (vals >= 0.0) & (vals <= 1.0)
+        if not np.any(mask):
+            continue
+
+        fig, ax = plt.subplots(figsize=(7, 5), constrained_layout=True, facecolor="white")
+        ax.set_facecolor("white")
+        ax.hist(vals[mask], bins=shape_bins, density=True, histtype="step",
+                color="steelblue", linewidth=2)
+        ax.set_xlim(0.0, 1.0)
+        ax.set_xlabel(xlabel, color="black")
+        ax.set_ylabel("PDF (density)", color="black")
+        ax.set_title(f"Probability Density of Filament {title_name}", color="black")
+        ax.tick_params(colors="black")
+        fig.suptitle(f"Pooled over all realisations ({sel_label})", fontsize=11, color="black")
+        fig.savefig(os.path.join(out_dir, f"{prefix_name}_pdf_{file_token}.png"),
+                    dpi=config.plot_dpi, bbox_inches="tight", facecolor="white")
         plt.close(fig)
-        
-        # 1D PDF Plot
-        fig, ax = plt.subplots(figsize=(6, 4), constrained_layout=True, facecolor='white')
-        ax.set_facecolor('white')
-        ax.hist(val_m, bins=bins_y, density=True, histtype='stepfilled', alpha=0.7, color='steelblue', edgecolor='black')
-        if v_min > 0:
-            ax.set_xscale('log')
-        ax.set_xlabel(f'Filament {label_str} [$N_{{\\rm p}}$]', color='black')
-        ax.set_ylabel('PDF (Density)', color='black')
-        ax.set_title(f'Distribution of Filament {label_str}', color='black')
-        ax.tick_params(colors='black')
-        
-        fig.savefig(os.path.join(out_dir, f"{prefix_name}_pdf_{file_str}.png"), 
-                    dpi=config.plot_dpi, bbox_inches='tight', facecolor='white')
-        plt.close(fig)
+
+    for shape_token, shape_index, shape_title, shape_label in shape_specs:
+        shape_vals = catalog_values(shape_index)
+        for mass_token, mass_index, mass_title in mass_specs:
+            mass_vals = catalog_values(mass_index)
+            mask = finite_mask(n_nodes_all, mass_vals, shape_vals)
+            mask &= (n_nodes_all > 0.0) & (mass_vals > 0.0)
+            mask &= (shape_vals >= 0.0) & (shape_vals <= 1.0)
+            if not np.any(mask):
+                continue
+
+            fig, ax = plt.subplots(figsize=(7, 5), constrained_layout=True, facecolor="white")
+            ax.set_facecolor("white")
+            scatter = ax.scatter(
+                n_nodes_all[mask],
+                mass_vals[mask],
+                c=shape_vals[mask],
+                cmap="viridis",
+                vmin=0.0,
+                vmax=1.0,
+                s=12.0,
+                alpha=0.75,
+                edgecolors="none",
+            )
+            if np.nanmax(n_nodes_all[mask]) > np.nanmin(n_nodes_all[mask]):
+                ax.set_xscale("log")
+            ax.set_yscale("log")
+            ax.set_xlabel(r"Filament node count $N_{\rm halo}$", color="black")
+            ax.set_ylabel(rf"{mass_title} member-halo mass [$M_\odot/h$]", color="black")
+            ax.set_title(
+                f"{mass_title} Member-Halo Mass vs Filament Node Count",
+                color="black",
+            )
+            ax.tick_params(colors="black")
+            cb = fig.colorbar(scatter, ax=ax, shrink=0.85, label=shape_label)
+            cb.ax.yaxis.set_tick_params(color="black")
+            cb.ax.yaxis.label.set_color("black")
+            fig.suptitle(f"Colored by filament {shape_title} ({sel_label})",
+                         fontsize=11, color="black")
+            fig.savefig(
+                os.path.join(
+                    out_dir,
+                    f"{prefix_name}_node_count_vs_{mass_token}_mass_by_{shape_token}.png",
+                ),
+                dpi=config.plot_dpi,
+                bbox_inches="tight",
+                facecolor="white",
+            )
+            plt.close(fig)
+
 def make_3panel_plot_scatter(
     scatter_data,
     lines_data,
@@ -603,12 +743,13 @@ def worker_task(data, fn: int, config: GlobalConfig, base_output_dir: str):
         "xx": valid_data.positions * config.coord_scale,
         "qq": valid_data.pos_lagrangian * config.coord_scale,
     }
+    halo_masses = valid_data.particles.astype(np.float64) * config.particle_mass
     mst_edges_by_tensor = {
         t_type: _compute_mst_edges(
             f_pos_by_tensor[t_type],
             config,
             verbose_label=f"file {fn} {t_type}",
-            masses=valid_data.particles
+            masses=halo_masses
         )
         for t_type in tensors_to_plot
     }
@@ -618,7 +759,8 @@ def worker_task(data, fn: int, config: GlobalConfig, base_output_dir: str):
     csv_header = (
         "comp_id,n_nodes,diameter_mpc_per_h,extent_x_mpc_per_h,"
         "extent_y_mpc_per_h,extent_z_mpc_per_h,span_slabs_x,span_slabs_y,"
-        "span_slabs_z,total_edge_len_mpc_per_h,mean_mass,max_mass,mode_mass"
+        "span_slabs_z,total_edge_len_mpc_per_h,mean_mass_msun_per_h,"
+        "max_mass_msun_per_h,mode_mass_msun_per_h,shape_s,shape_q,shape_t"
     )
     for t_type, mst_dict in mst_edges_by_tensor.items():
         for th, payload in mst_dict.items():
@@ -835,22 +977,19 @@ def estimated_pngs_per_file(config: GlobalConfig) -> int:
     return view_count * 3 * n_tensors
 
 
-def main():
-    parser = setup_common_argparse("Spatial Slices Projection Pipeline")
-    args = parser.parse_args()
-    config = get_global_config(args)
-
-    if args.dry_run:
-        from integrity_validation import run_integrity_validation
-        raise SystemExit(0 if run_integrity_validation([config]) else 1)
-
+def run_spatial_for_config(config: GlobalConfig):
     output_dir = config.output_dir("HaloShape_Slices")
+    os.makedirs(output_dir, exist_ok=True)
 
     t0 = time.time()
     figs_per_file = estimated_pngs_per_file(config)
-    print(f"Running Spatial Slices Projection standalone for {config.num_files} files with {config.num_workers} workers...")
+    dataset_label = os.path.basename(config.data_dir.rstrip("/"))
+    print("\n==================================================")
+    print(f"Running Spatial Slices Projection standalone for {config.data_dir}")
+    print(f"Processing {config.num_files} files with {config.num_workers} workers.")
     print(f"[주의] 예상 출력 규모: 파일당 ~{figs_per_file}개, 총 ~{config.num_files * figs_per_file:,}개 PNG "
           f"(dpi={config.plot_dpi}). --nfiles/--num-slices/--plot-dpi로 조절하세요.")
+    print("==================================================")
 
     tasks = [(fi, config, output_dir) for fi in range(config.num_files)]
     with Pool(config.num_workers) as pool:
@@ -865,27 +1004,43 @@ def main():
             mst_edges_by_tensor = res[1]
             for t_type, mst_dict in mst_edges_by_tensor.items():
                 if t_type not in global_catalog:
-                    global_catalog[t_type] = {}
+                    global_catalog[t_type] = []
                 for th, payload in mst_dict.items():
                     if payload is None or not payload["catalog"]:
                         continue
-                    if th not in global_catalog[t_type]:
-                        global_catalog[t_type][th] = []
-                    global_catalog[t_type][th].extend(payload["catalog"])
+                    global_catalog[t_type].extend(payload["catalog"])
                     
     # Generate accumulated statistics plots
     catalog_suffix = spatial_catalog_suffix(config)
-    print("Generating accumulated MST mass statistics plots...")
-    for t_type, mst_dict in global_catalog.items():
-        for th, catalog in mst_dict.items():
-            if not catalog: continue
-            threshold_token = _numeric_token(th)
-            prefix_name = f"mst_stats_accumulated_{t_type}_th{threshold_token}{catalog_suffix}"
-            # save the accumulated plots at the root of output_dir
-            plot_filament_mass_statistics(catalog, output_dir, prefix_name, config)
+    print("Generating accumulated MST mass statistics plots (All realizations combined)...")
+    for t_type, catalog in global_catalog.items():
+        if not catalog: continue
+        prefix_name = f"mst_stats_accumulated_{t_type}{catalog_suffix}"
+        # save the accumulated plots at the root of output_dir
+        plot_filament_node_count_statistics(catalog, output_dir, prefix_name, config)
 
     print(f"All files processed ({n_done}/{len(results)} files produced output).")
-    print(f"Standalone execution completed in {time.time() - t0:.1f}s.")
+    print(f"{dataset_label} standalone execution completed in {time.time() - t0:.1f}s.")
+
+
+def main():
+    parser = setup_common_argparse("Spatial Slices Projection Pipeline")
+    args = parser.parse_args()
+    configs = get_configs_from_args(args)
+
+    if args.dry_run:
+        from integrity_validation import run_integrity_validation
+        raise SystemExit(0 if run_integrity_validation(configs) else 1)
+
+    if not configs:
+        print("[오류] 설정된 config가 없습니다.")
+        return
+
+    t_total = time.time()
+    for config in configs:
+        run_spatial_for_config(config)
+    if len(configs) > 1:
+        print(f"\nAll Spatial Slices datasets completed in {time.time() - t_total:.1f}s.")
 
 
 if __name__ == "__main__":
