@@ -93,7 +93,8 @@ class GlobalConfig:
     norm_line_length: float = 3.0
     filament_method: str = "MST"  # "MST", "T-web", "all", or "none"
     filament_mst_dist: float = -1.0
-    filament_mst_mean_sep_factor: float = 1.0  # th = mean separation (L^3/N)^(1/3)
+    # Automatic MST linking length: th = thr * (L^3/N)^(1/3).
+    filament_mst_thr: float = 0.5
     filament_tweb_th: float = 5e-12
 
     # Plotting
@@ -207,7 +208,7 @@ class GlobalConfig:
                 "filament_method must be 'MST', 'T-web', 'all', 'none', or None, "
                 f"got {self.filament_method!r}"
             )
-        require_positive_real("filament_mst_mean_sep_factor")
+        require_positive_real("filament_mst_thr")
         require_finite_real("filament_mst_dist")
         if self.filament_mst_dist == 0:
             raise ValueError(
@@ -324,11 +325,9 @@ def setup_common_argparse(description: str) -> argparse.ArgumentParser:
             "space; T-web applies only to Eulerian (xx) panels"
         ),
     )
-    parser.add_argument("--filament-mst-dist", type=float, default=-1.0, help="MST max linking distance in Mpc/h; negative = auto (filament-mst-mean-sep-factor x mean halo separation)")
-    parser.add_argument("--filament-mst-mean-sep-factor", type=float, default=1.0,
-                        help="Mean-separation multiplier for the automatic MST linking distance. "
-                             "NOTE: 1.0 x mean separation (~6.9 Mpc/h at Np>=100) is above the "
-                             "percolation threshold (~4-5), so the largest component spans the box.")
+    parser.add_argument("--filament-mst-dist", type=float, default=-1.0, help="MST max linking distance in Mpc/h; negative = auto (thr x mean halo separation)")
+    parser.add_argument("--thr", dest="filament_mst_thr", type=float, default=0.5,
+                        help="Mean-separation multiplier for automatic MST linking distance; default 0.5.")
     parser.add_argument("--filament-tweb-th", type=float, default=5e-12, help="ABSOLUTE T-web eigenvalue threshold in raw catalog tide units")
 
     # two_point_cf.py
@@ -402,7 +401,7 @@ def get_global_config(args: argparse.Namespace, data_dir: str = None) -> GlobalC
         norm_line_length=getattr(args, 'norm_line_length', 3.0),
         filament_method=None if getattr(args, 'filament_method', 'MST') == "none" else getattr(args, 'filament_method', 'MST'),
         filament_mst_dist=getattr(args, 'filament_mst_dist', -1.0),
-        filament_mst_mean_sep_factor=getattr(args, 'filament_mst_mean_sep_factor', 1.0),
+        filament_mst_thr=getattr(args, 'filament_mst_thr', 0.5),
         filament_tweb_th=getattr(args, 'filament_tweb_th', 5e-12)
     )
 

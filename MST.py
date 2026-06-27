@@ -62,17 +62,6 @@ class RealizationStats:
     alignment_cos: np.ndarray = field(default_factory=_empty_float_array)
 
 
-@dataclass(frozen=True)
-class WithSpec:
-    kind: str
-    token: str
-    label: str
-    mean_sep_factor: float
-    min_particles: int = 0
-    mass_log_range: tuple[float, float] | None = None
-    include_mass_upper: bool = False
-
-
 def _positive_float(value: str) -> float:
     parsed = float(value)
     if not np.isfinite(parsed) or parsed <= 0.0:
@@ -87,81 +76,11 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
-def _is_integer_value(value: float) -> bool:
-    return np.isfinite(value) and float(value).is_integer()
-
-
-def build_with_specs(
-    with_type: str,
-    range_start: float,
-    range_end: float,
-    diff: int,
-    base_mean_sep_factor: float,
-) -> list[WithSpec]:
-    if not np.isfinite(range_start) or not np.isfinite(range_end):
-        raise ValueError("range_start and range_end must be finite numbers")
-    if diff <= 0:
-        raise ValueError("diff must be a positive integer")
-    if base_mean_sep_factor <= 0.0 or not np.isfinite(base_mean_sep_factor):
-        raise ValueError("base_mean_sep_factor must be finite and positive")
-
-    kind = with_type.strip().lower()
-    if kind not in {"thr", "np", "mass"}:
-        raise ValueError("with type must be one of: thr, np, mass")
-
-    if kind == "thr":
-        if range_start <= 0.0 or range_end <= 0.0:
-            raise ValueError("thr range values must be positive")
-        if range_end <= range_start:
-            raise ValueError("thr range_end must be greater than range_start")
-        if diff < 2:
-            raise ValueError("thr diff must be at least 2")
-        values = np.linspace(range_start, range_end, diff)
-        return [
-            WithSpec(
-                kind=kind,
-                token=f"thr{numeric_token(value)}",
-                label=rf"$f_{{\rm sep}}={value:.4g}$",
-                mean_sep_factor=float(value),
-            )
-            for value in values
-        ]
-
-    if kind == "np":
-        if range_start < 0.0 or range_end < 0.0:
-            raise ValueError("np range values must be non-negative")
-        if not _is_integer_value(range_start) or not _is_integer_value(range_end):
-            raise ValueError("np range_start and range_end must be integer-valued")
-        start = int(range_start)
-        end = int(range_end)
-        if end < start:
-            raise ValueError("np range_end must be greater than or equal to range_start")
-        if (end - start) % diff != 0:
-            raise ValueError("np range width must be divisible by diff")
-        return [
-            WithSpec(
-                kind=kind,
-                token=f"np{value}",
-                label=rf"$N_p \geq {value}$",
-                mean_sep_factor=base_mean_sep_factor,
-                min_particles=value,
-            )
-            for value in range(start, end + 1, diff)
-        ]
-
-    if range_end <= range_start:
-        raise ValueError("mass range_end must be greater than range_start")
-    edges = np.linspace(range_start, range_end, diff + 1)
-    specs = []
-    for lo, hi in zip(edges[:-1], edges[1:]):
-        specs.append(WithSpec(
-            kind=kind,
-            token=f"logM{numeric_token(lo)}-{numeric_token(hi)}",
-            label=rf"$10^{{{lo:.3g}}}\leq M < 10^{{{hi:.3g}}}$",
-            mean_sep_factor=base_mean_sep_factor,
-            mass_log_range=(float(lo), float(hi)),
-        ))
-    return specs
+def _nonnegative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("value must be a non-negative integer")
+    return parsed
 
 
 def _realization_sort_key(path: Path):
@@ -283,28 +202,22 @@ def _empty_stats(path: Path, n_halos: int, threshold: float) -> RealizationStats
 
 def process_catalog_path(
     catalog_path: str | Path,
-    mean_sep_factor: float,
+    thr: float,
     box_size: float = DEFAULT_CONFIG.box_size,
     grid_size: int = DEFAULT_CONFIG.grid_size,
     particle_mass: float = DEFAULT_CONFIG.particle_mass,
     min_particles: int = 0,
-    mass_log_range: tuple[float, float] | None = None,
-    include_mass_upper: bool = False,
 ) -> RealizationStats | None:
     """
-    Read one realization, find MST filament components, and return raw component
-    statistics. No particle-count cut is applied.
+    Read one realization, find MST filament components, and return raw
+    component statistics after the optional particle-count cutoff.
     """
-    if mean_sep_factor <= 0.0 or not np.isfinite(mean_sep_factor):
-        raise ValueError("mean_sep_factor must be finite and positive")
+    if thr <= 0.0 or not np.isfinite(thr):
+        raise ValueError("thr must be finite and positive")
     if box_size <= 0.0 or grid_size <= 0 or particle_mass <= 0.0:
         raise ValueError("box_size, grid_size, and particle_mass must be positive")
     if min_particles < 0:
         raise ValueError("min_particles must be non-negative")
-    if mass_log_range is not None:
-        log_min, log_max = mass_log_range
-        if not np.isfinite(log_min) or not np.isfinite(log_max) or log_max <= log_min:
-            raise ValueError("mass_log_range must be finite and increasing")
 
     path = Path(catalog_path)
     raw = read_catalog_path(str(path))
@@ -317,26 +230,16 @@ def process_catalog_path(
     masses_all = particles * particle_mass
 
     selected = particles >= float(min_particles)
-    if mass_log_range is not None:
-        log_min, log_max = mass_log_range
-        positive_mass = masses_all > 0.0
-        log_mass = np.full(len(masses_all), np.nan, dtype=np.float64)
-        log_mass[positive_mass] = np.log10(masses_all[positive_mass])
-        selected &= log_mass >= log_min
-        if include_mass_upper:
-            selected &= log_mass <= log_max
-        else:
-            selected &= log_mass < log_max
 
     n_halos = int(np.count_nonzero(selected))
     if n_halos < 3:
-        threshold = box_size / np.cbrt(max(n_halos, 1)) * mean_sep_factor
+        threshold = box_size / np.cbrt(max(n_halos, 1)) * thr
         return _empty_stats(path, n_halos, threshold)
 
     coord_scale = box_size / grid_size
     pos = (positions[selected] * coord_scale) % box_size
     masses = masses_all[selected]
-    threshold = box_size / np.cbrt(float(n_halos)) * mean_sep_factor
+    threshold = box_size / np.cbrt(float(n_halos)) * thr
 
     tree = cKDTree(pos, boxsize=box_size)
     dist_mat = tree.sparse_distance_matrix(tree, max_distance=threshold)
@@ -396,6 +299,22 @@ def process_catalog_path(
         alignment_node_count.extend([component_node_count] * len(component_cosines))
         alignment_cos.extend(component_cosines)
 
+    # Fail loudly: node count, the mass statistics and the alignment cosines must
+    # always be finite (only S/Q/T may legitimately be NaN for a degenerate
+    # shape). A NaN/inf here means a silent numerical fault, not missing data.
+    for _name, _vals in (
+        ("node_count", node_count),
+        ("mean_mass", mean_mass),
+        ("mode_mass", mode_mass),
+        ("max_mass", max_mass),
+        ("alignment_cos", alignment_cos),
+    ):
+        if _vals and not np.all(np.isfinite(_vals)):
+            raise RuntimeError(
+                f"{path.name}: non-finite {_name} among MST components — "
+                "refusing to emit silent NaN/inf"
+            )
+
     return RealizationStats(
         path=path,
         n_halos=n_halos,
@@ -438,6 +357,19 @@ def _nanmean_rows(rows: list[np.ndarray], width: int) -> np.ndarray:
     )
 
 
+def _nanstd_rows(rows: list[np.ndarray], width: int) -> np.ndarray:
+    """Per-column sample std (ddof=1) across realisations, NaN where < 2 contribute."""
+    if not rows:
+        return np.full(width, np.nan, dtype=np.float64)
+    arr = np.vstack(rows)
+    counts = np.isfinite(arr).sum(axis=0)
+    out = np.full(arr.shape[1], np.nan, dtype=np.float64)
+    valid = counts > 1
+    if np.any(valid):
+        out[valid] = np.nanstd(arr[:, valid], axis=0, ddof=1)
+    return out
+
+
 def average_pdfs(results: list[RealizationStats], bins_by_key: dict[str, np.ndarray]):
     averaged = {}
     for key, bins in bins_by_key.items():
@@ -461,17 +393,23 @@ def _binned_mean(x: np.ndarray, y: np.ndarray, bins: np.ndarray) -> np.ndarray:
     return out
 
 
+def _profile_mean_scatter(
+    results: list[RealizationStats], key: str, node_bins: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Ensemble mean and realisation-to-realisation std of a per-bin profile."""
+    rows = [_binned_mean(r.node_count, getattr(r, key), node_bins) for r in results]
+    width = len(node_bins) - 1
+    return _nanmean_rows(rows, width), _nanstd_rows(rows, width)
+
+
 def average_mass_profiles_by_node_count(
     results: list[RealizationStats], node_bins: np.ndarray
 ) -> dict[str, np.ndarray]:
-    profiles = {}
-    for key in MASS_STAT_KEYS:
-        rows = [
-            _binned_mean(result.node_count, getattr(result, key), node_bins)
-            for result in results
-        ]
-        profiles[key] = _nanmean_rows(rows, len(node_bins) - 1)
-    return profiles
+    """Ensemble-mean profile per mass statistic (realisation scatter dropped)."""
+    return {
+        key: _profile_mean_scatter(results, key, node_bins)[0]
+        for key in MASS_STAT_KEYS
+    }
 
 
 def average_alignment_mean_by_node_count(
@@ -494,44 +432,64 @@ def average_alignment_mean_by_node_count(
 
 
 def _node_count_bins(results: list[RealizationStats]) -> np.ndarray:
+    """
+    Node-count bin edges that never split a discrete integer count.
+
+    Node count is integer-valued, so sub-integer-width bins alias into an
+    empty/occupied comb. Unit-width (half-integer) bins are therefore used
+    where filaments are common (small N, and entirely when the range is short).
+    For a long tail, geometric bins take over above ``LINEAR_TOP`` starting one
+    geometric step past the seam, so the first wide bin is several counts wide
+    (no lone width-one bin at the join) and every bin still spans >= 1 count.
+    """
+    # Integer bins only where filaments are abundant per realisation (small N);
+    # beyond ~15 single-count bins get too sparse and their realisation scatter
+    # turns spiky, so geometric (multi-count) bins take over there.
+    LINEAR_TOP = 15
+    ALL_INTEGER_MAX = 30
+
     node_counts = np.concatenate([result.node_count for result in results])
     finite = node_counts[np.isfinite(node_counts)]
     if finite.size == 0:
         return np.array([2.5, 3.5], dtype=np.float64)
 
     max_count = int(np.max(finite))
-    if max_count <= 80:
+    if max_count <= ALL_INTEGER_MAX:
         return np.arange(2.5, max_count + 1.5, 1.0, dtype=np.float64)
 
-    edges = np.logspace(np.log10(2.5), np.log10(max_count + 0.5), 41)
-    edges = np.unique(edges)
-    if len(edges) < 2:
-        return np.array([2.5, max_count + 0.5], dtype=np.float64)
-    return edges
+    edges = list(np.arange(2.5, LINEAR_TOP + 1.5, 1.0))  # integers 3..LINEAR_TOP
+    # Drop the seam point (== edges[-1]); the next geometric edge is already
+    # several counts away, so the join bin is wide rather than width-one.
+    log_edges = np.logspace(np.log10(LINEAR_TOP + 0.5), np.log10(max_count + 0.5), 22)
+    edges.extend(float(value) for value in log_edges[1:])
+    return np.asarray(edges, dtype=np.float64)
 
 
-def _default_output_dir(input_dir: Path, mean_sep_factor: float) -> Path:
-    return Path("output") / input_dir.name / "MST" / f"meansep{numeric_token(mean_sep_factor)}"
+def _default_output_dir(
+    input_dir: Path, thr: float, min_particles: int
+) -> Path:
+    suffix = f"thr{numeric_token(thr)}_pN{min_particles}"
+    return Path("output") / input_dir.name / "MST" / suffix
 
 
-def _default_overlay_output_dir(input_dir: Path) -> Path:
-    return Path("output") / input_dir.name / "MST" / "overlay"
+def _style_axes(ax) -> None:
+    """Shared cosmetic defaults: black ticks and a light background grid."""
+    ax.tick_params(colors="black")
+    ax.grid(True, which="both", alpha=0.25, linewidth=0.6)
+    ax.set_axisbelow(True)
 
 
-def _overlay_filename(with_type: str, range_start: float, range_end: float, diff: int) -> str:
-    if with_type == "np":
-        suffix = f"with_np_{int(range_start)}_{int(range_end)}_step{diff}"
-    elif with_type == "mass":
-        suffix = (
-            f"with_mass_log{numeric_token(range_start)}_"
-            f"log{numeric_token(range_end)}_bins{diff}"
-        )
-    else:
-        suffix = (
-            f"with_thr_{numeric_token(range_start)}_"
-            f"{numeric_token(range_end)}_n{diff}"
-        )
-    return f"MST_skeleton_alignment_mean_cos_by_node_count_{suffix}.png"
+def _bin_centers(bins: np.ndarray, log: bool) -> np.ndarray:
+    if log:
+        return np.sqrt(bins[:-1] * bins[1:])
+    return 0.5 * (bins[:-1] + bins[1:])
+
+
+def _step_band(ax, bins: np.ndarray, lo: np.ndarray, hi: np.ndarray, color: str) -> None:
+    """Shade a ``stairs``-aligned band; NaN columns are skipped automatically."""
+    lo_step = np.append(lo, lo[-1])
+    hi_step = np.append(hi, hi[-1])
+    ax.fill_between(bins, lo_step, hi_step, step="post", color=color, alpha=0.18, linewidth=0)
 
 
 def _plot_pdf(
@@ -542,39 +500,68 @@ def _plot_pdf(
     out_path: Path,
     plot_dpi: int,
     log_x: bool = False,
+    log_y: bool = False,
+    xlim: tuple[float, float] | None = None,
 ) -> None:
+    plot_vals = np.array(values, dtype=np.float64)
+    plot_vals[~np.isfinite(plot_vals)] = np.nan
+    if log_y:
+        # zero-density bins cannot sit on a log axis; drop them to gaps.
+        plot_vals = np.where(plot_vals > 0.0, plot_vals, np.nan)
+
     fig, ax = plt.subplots(figsize=(7, 5), constrained_layout=True, facecolor="white")
     ax.set_facecolor("white")
-    ax.stairs(np.nan_to_num(values, nan=0.0), bins, color="steelblue", linewidth=2)
+    if not log_y:
+        ax.stairs(plot_vals, bins, color="steelblue", fill=True, alpha=0.25, baseline=0.0)
+    ax.stairs(plot_vals, bins, color="steelblue", linewidth=2, baseline=None)
     if log_x:
         ax.set_xscale("log")
+    if log_y:
+        ax.set_yscale("log")
+    if xlim is not None:
+        ax.set_xlim(*xlim)
     ax.set_xlabel(xlabel, color="black")
     ax.set_ylabel("Realization-averaged PDF", color="black")
     ax.set_title(title, color="black")
-    ax.tick_params(colors="black")
+    _style_axes(ax)
     fig.savefig(out_path, dpi=plot_dpi, bbox_inches="tight", facecolor="white")
     plt.close(fig)
 
 
 def _plot_mass_profile(
     values: np.ndarray,
+    scatter: np.ndarray | None,
     bins: np.ndarray,
     ylabel: str,
     title: str,
     out_path: Path,
     plot_dpi: int,
 ) -> None:
+    values = np.asarray(values, dtype=np.float64)
+    log_x = bins[-1] / bins[0] > 20.0
+    log_y = bool(np.any(np.isfinite(values) & (values > 0.0)))
+
     fig, ax = plt.subplots(figsize=(7, 5), constrained_layout=True, facecolor="white")
     ax.set_facecolor("white")
-    ax.stairs(np.nan_to_num(values, nan=0.0), bins, color="steelblue", linewidth=2)
-    if bins[-1] / bins[0] > 20.0:
+    if scatter is not None:
+        lo = values - scatter
+        hi = values + scatter
+        if log_y:
+            # A symmetric +/-1 sigma band can dip <= 0 where the realisation
+            # scatter rivals the mean; drop that lower edge to a gap instead of
+            # faking a value that would spike on the log axis.
+            lo = np.where(np.isfinite(lo) & (lo > 0.0), lo, np.nan)
+        _step_band(ax, bins, lo, hi, "steelblue")
+    ax.stairs(values, bins, color="steelblue", linewidth=2, baseline=None)
+    ax.plot(_bin_centers(bins, log_x), values, "o", color="navy", markersize=3)
+    if log_x:
         ax.set_xscale("log")
-    if np.any(np.isfinite(values) & (values > 0.0)):
+    if log_y:
         ax.set_yscale("log")
     ax.set_xlabel(r"Filament node count $N_{\rm halo}$", color="black")
     ax.set_ylabel(ylabel, color="black")
     ax.set_title(title, color="black")
-    ax.tick_params(colors="black")
+    _style_axes(ax)
     fig.savefig(out_path, dpi=plot_dpi, bbox_inches="tight", facecolor="white")
     plt.close(fig)
 
@@ -584,58 +571,82 @@ def _plot_alignment_mean_profile(
     node_bins: np.ndarray,
     out_path: Path,
     plot_dpi: int,
-    label: str | None = None,
 ) -> None:
+    values = np.asarray(values, dtype=np.float64)
+    log_x = node_bins[-1] / node_bins[0] > 20.0
+
     fig, ax = plt.subplots(figsize=(7, 5), constrained_layout=True, facecolor="white")
     ax.set_facecolor("white")
-    ax.stairs(
-        np.nan_to_num(values, nan=0.0),
-        node_bins,
-        color="steelblue",
-        linewidth=2,
-        label=label,
-    )
-    if node_bins[-1] / node_bins[0] > 20.0:
+    # For random 3D orientations E[|cos theta|] = 1/2, the no-alignment baseline.
+    ax.axhline(0.5, color="0.5", linestyle="--", linewidth=1.0,
+               label=r"isotropic $\langle|\cos\theta|\rangle=\frac{1}{2}$")
+    ax.stairs(values, node_bins, color="steelblue", linewidth=2,
+              label=r"MST skeleton", baseline=None)
+    ax.plot(_bin_centers(node_bins, log_x), values, "o", color="navy", markersize=3)
+    if log_x:
         ax.set_xscale("log")
     ax.set_ylim(0.0, 1.0)
-    ax.axhline(0.0, color="black", linewidth=0.8, alpha=0.5)
     ax.set_xlabel(r"Filament node count $N_{\rm halo}$", color="black")
     ax.set_ylabel(r"Pooled mean adjacent skeleton $\langle |\cos\theta| \rangle$", color="black")
     ax.set_title("Mean MST Skeleton Alignment by Filament Node Count", color="black")
-    ax.tick_params(colors="black")
-    if label is not None:
-        ax.legend(frameon=False)
+    _style_axes(ax)
+    ax.legend(frameon=False, fontsize=9)
     fig.savefig(out_path, dpi=plot_dpi, bbox_inches="tight", facecolor="white")
     plt.close(fig)
 
 
-def _plot_alignment_overlay(
-    series: list[tuple[str, np.ndarray]],
-    node_bins: np.ndarray,
-    out_path: Path,
-    plot_dpi: int,
-    title: str,
+_SHAPE_OVERLAY_SPECS = (
+    ("sphericity", r"Sphericity $S=c/a$", "#1f77b4"),
+    ("intermediacy", r"Intermediacy $q=b/a$", "#2ca02c"),
+    ("triaxiality", r"Triaxiality $T$", "#d62728"),
+)
+_MASS_OVERLAY_SPECS = (
+    ("mean_mass", "Mean", "#1f77b4"),
+    ("mode_mass", "Mode", "#2ca02c"),
+    ("max_mass", "Maximum", "#d62728"),
+)
+
+
+def _plot_shape_overlay(
+    pdfs: dict[str, np.ndarray], out_path: Path, plot_dpi: int
 ) -> None:
-    fig, ax = plt.subplots(figsize=(7.5, 5.2), constrained_layout=True, facecolor="white")
+    """All three component-shape PDFs on one axis for direct comparison."""
+    fig, ax = plt.subplots(figsize=(7, 5), constrained_layout=True, facecolor="white")
     ax.set_facecolor("white")
-    colors = plt.cm.viridis(np.linspace(0.08, 0.92, max(len(series), 1)))
-    for color, (label, values) in zip(colors, series):
-        ax.stairs(
-            np.nan_to_num(values, nan=0.0),
-            node_bins,
-            linewidth=2,
-            color=color,
-            label=label,
-        )
-    if node_bins[-1] / node_bins[0] > 20.0:
+    for key, label, color in _SHAPE_OVERLAY_SPECS:
+        vals = np.array(pdfs[key], dtype=np.float64)
+        vals[~np.isfinite(vals)] = np.nan
+        ax.stairs(vals, SHAPE_BINS, color=color, linewidth=2, label=label, baseline=None)
+    ax.set_xlim(0.0, 1.0)
+    ax.set_xlabel("Component shape ratio", color="black")
+    ax.set_ylabel("Realization-averaged PDF", color="black")
+    ax.set_title("MST Filament Shape-Ratio PDFs", color="black")
+    _style_axes(ax)
+    ax.legend(frameon=False, fontsize=9)
+    fig.savefig(out_path, dpi=plot_dpi, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+
+
+def _plot_mass_overlay(
+    profiles: dict[str, np.ndarray], bins: np.ndarray, out_path: Path, plot_dpi: int
+) -> None:
+    """Mean / mode / maximum member-halo mass profiles on one log axis."""
+    log_x = bins[-1] / bins[0] > 20.0
+    centers = _bin_centers(bins, log_x)
+    fig, ax = plt.subplots(figsize=(7, 5), constrained_layout=True, facecolor="white")
+    ax.set_facecolor("white")
+    for key, label, color in _MASS_OVERLAY_SPECS:
+        vals = np.asarray(profiles[key], dtype=np.float64)
+        ax.stairs(vals, bins, color=color, linewidth=2, label=label, baseline=None)
+        ax.plot(centers, vals, "o", color=color, markersize=3)
+    if log_x:
         ax.set_xscale("log")
-    ax.set_ylim(0.0, 1.0)
-    ax.axhline(0.0, color="black", linewidth=0.8, alpha=0.5)
+    ax.set_yscale("log")
     ax.set_xlabel(r"Filament node count $N_{\rm halo}$", color="black")
-    ax.set_ylabel(r"Pooled mean adjacent skeleton $\langle |\cos\theta| \rangle$", color="black")
-    ax.set_title(title, color="black")
-    ax.tick_params(colors="black")
-    ax.legend(frameon=False, fontsize=8)
+    ax.set_ylabel(r"Member-halo mass [$M_\odot/h$]", color="black")
+    ax.set_title("Member-Halo Mass Statistics by Filament Node Count", color="black")
+    _style_axes(ax)
+    ax.legend(frameon=False, fontsize=9)
     fig.savefig(out_path, dpi=plot_dpi, bbox_inches="tight", facecolor="white")
     plt.close(fig)
 
@@ -691,33 +702,36 @@ def write_plots(
         out_dir / "MST_node_count_pdf.png",
         plot_dpi,
         log_x=node_bins[-1] / node_bins[0] > 20.0,
+        log_y=True,
+    )
+    _plot_shape_overlay(pdfs, out_dir / "MST_shape_ratio_pdf_overlay.png", plot_dpi)
+
+    mass_titles = {
+        "mean_mass": (r"Mean member-halo mass [$M_\odot/h$]",
+                      "Mean Member-Halo Mass by Filament Node Count"),
+        "mode_mass": (r"Mode member-halo mass [$M_\odot/h$]",
+                      "Mode Member-Halo Mass by Filament Node Count"),
+        "max_mass": (r"Maximum member-halo mass [$M_\odot/h$]",
+                     "Maximum Member-Halo Mass by Filament Node Count"),
+    }
+    mass_means: dict[str, np.ndarray] = {}
+    for key in MASS_STAT_KEYS:
+        mean, scatter = _profile_mean_scatter(results, key, node_bins)
+        mass_means[key] = mean
+        ylabel, title = mass_titles[key]
+        _plot_mass_profile(
+            mean,
+            scatter,
+            node_bins,
+            ylabel,
+            title,
+            out_dir / f"MST_{key}_by_node_count.png",
+            plot_dpi,
+        )
+    _plot_mass_overlay(
+        mass_means, node_bins, out_dir / "MST_mass_by_node_count_overlay.png", plot_dpi
     )
 
-    mass_profiles = average_mass_profiles_by_node_count(results, node_bins)
-    _plot_mass_profile(
-        mass_profiles["mean_mass"],
-        node_bins,
-        r"Mean member-halo mass [$M_\odot/h$]",
-        "Mean Member-Halo Mass by Filament Node Count",
-        out_dir / "MST_mean_mass_by_node_count.png",
-        plot_dpi,
-    )
-    _plot_mass_profile(
-        mass_profiles["mode_mass"],
-        node_bins,
-        r"Mode member-halo mass [$M_\odot/h$]",
-        "Mode Member-Halo Mass by Filament Node Count",
-        out_dir / "MST_mode_mass_by_node_count.png",
-        plot_dpi,
-    )
-    _plot_mass_profile(
-        mass_profiles["max_mass"],
-        node_bins,
-        r"Maximum member-halo mass [$M_\odot/h$]",
-        "Maximum Member-Halo Mass by Filament Node Count",
-        out_dir / "MST_max_mass_by_node_count.png",
-        plot_dpi,
-    )
     alignment_mean = average_alignment_mean_by_node_count(
         results,
         node_bins,
@@ -737,7 +751,7 @@ def _process_task(args):
 
 def run_pipeline(
     input_dir: str | Path,
-    mean_sep_factor: float,
+    thr: float,
     nfiles: int | None = 500,
     output_dir: str | Path | None = None,
     box_size: float = DEFAULT_CONFIG.box_size,
@@ -746,8 +760,6 @@ def run_pipeline(
     plot_dpi: int = DEFAULT_CONFIG.plot_dpi,
     use_multiprocessing: bool = True,
     min_particles: int = 0,
-    mass_log_range: tuple[float, float] | None = None,
-    include_mass_upper: bool = False,
 ) -> Path:
     input_path = Path(input_dir)
     catalog_paths = discover_catalog_paths(input_path, nfiles=nfiles)
@@ -757,13 +769,11 @@ def run_pipeline(
     tasks = [
         (
             path,
-            mean_sep_factor,
+            thr,
             box_size,
             grid_size,
             particle_mass,
             min_particles,
-            mass_log_range,
-            include_mass_upper,
         )
         for path in catalog_paths
     ]
@@ -779,134 +789,38 @@ def run_pipeline(
     if not filament_results:
         raise RuntimeError("catalogs were read, but no MST components with >=3 nodes were found")
 
-    out_dir = Path(output_dir) if output_dir is not None else _default_output_dir(input_path, mean_sep_factor)
+    out_dir = (
+        Path(output_dir)
+        if output_dir is not None
+        else _default_output_dir(input_path, thr, min_particles)
+    )
     write_plots(filament_results, out_dir, plot_dpi=plot_dpi)
 
     mean_threshold = float(np.mean([result.threshold for result in all_results]))
     print(
         f"[MST] input={input_path} files={len(all_results)}/{len(catalog_paths)} "
-        f"with_filaments={len(filament_results)} mean_threshold={mean_threshold:.6g} "
+        f"with_filaments={len(filament_results)} min_particles={min_particles} "
+        f"mean_threshold={mean_threshold:.6g} "
         f"output={out_dir}",
         flush=True,
     )
     return out_dir
 
 
-def _process_catalogs(
-    catalog_paths: list[Path],
-    spec: WithSpec,
-    box_size: float,
-    grid_size: int,
-    particle_mass: float,
-    use_multiprocessing: bool,
-) -> list[RealizationStats]:
-    tasks = [
-        (
-            path,
-            spec.mean_sep_factor,
-            box_size,
-            grid_size,
-            particle_mass,
-            spec.min_particles,
-            spec.mass_log_range,
-            spec.include_mass_upper,
-        )
-        for path in catalog_paths
-    ]
-    if use_multiprocessing and len(tasks) > 1:
-        workers = min(len(tasks), os.cpu_count() or 1)
-        with mp.Pool(workers) as pool:
-            processed = pool.map(_process_task, tasks)
-    else:
-        processed = [_process_task(task) for task in tasks]
-    return [
-        result
-        for result in processed
-        if result is not None and len(result.alignment_node_count) > 0
-    ]
-
-
-def run_overlay_pipeline(
-    input_dir: str | Path,
-    with_type: str,
-    range_start: float,
-    range_end: float,
-    diff: int,
-    nfiles: int | None = 500,
-    output_dir: str | Path | None = None,
-    box_size: float = DEFAULT_CONFIG.box_size,
-    grid_size: int = DEFAULT_CONFIG.grid_size,
-    particle_mass: float = DEFAULT_CONFIG.particle_mass,
-    plot_dpi: int = DEFAULT_CONFIG.plot_dpi,
-    use_multiprocessing: bool = True,
-    base_mean_sep_factor: float = 0.5,
-) -> Path:
-    input_path = Path(input_dir)
-    specs = build_with_specs(
-        with_type,
-        range_start,
-        range_end,
-        diff,
-        base_mean_sep_factor=base_mean_sep_factor,
-    )
-    catalog_paths = discover_catalog_paths(input_path, nfiles=nfiles)
-    if not catalog_paths:
-        raise FileNotFoundError(f"no {CATALOG_NAME} catalogs found under {input_path}")
-
-    collected: list[tuple[WithSpec, list[RealizationStats]]] = []
-    for spec in specs:
-        results = _process_catalogs(
-            catalog_paths,
-            spec,
-            box_size=box_size,
-            grid_size=grid_size,
-            particle_mass=particle_mass,
-            use_multiprocessing=use_multiprocessing,
-        )
-        if results:
-            collected.append((spec, results))
-        else:
-            print(f"[MST overlay] skipped {spec.label}: no adjacent skeleton angles", flush=True)
-
-    if not collected:
-        raise RuntimeError("no overlay variants produced adjacent skeleton angles")
-
-    all_results = [result for _, results in collected for result in results]
-    node_bins = _node_count_bins(all_results)
-    series = [
-        (spec.label, average_alignment_mean_by_node_count(results, node_bins))
-        for spec, results in collected
-    ]
-
-    out_dir = Path(output_dir) if output_dir is not None else _default_overlay_output_dir(input_path)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / _overlay_filename(with_type, range_start, range_end, diff)
-    _plot_alignment_overlay(
-        series,
-        node_bins,
-        out_path,
-        plot_dpi,
-        title=f"MST Skeleton Alignment Overlay ({with_type})",
-    )
-    print(
-        f"[MST overlay] input={input_path} type={with_type} files={len(catalog_paths)} "
-        f"variants={len(collected)}/{len(specs)} output={out_path}",
-        flush=True,
-    )
-    return out_path
-
-
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="MST filament PDF pipeline")
     parser.add_argument("--input", required=True, type=Path, help="FoF input folder, e.g. data/FoF_R")
     parser.add_argument(
-        "--mean-sep-factor",
+        "--thr",
         default=0.5,
         type=_positive_float,
-        help=(
-            "Base MST threshold factor. Used directly without --with and as the "
-            "fixed threshold factor for --with np/mass. Default: 0.5"
-        ),
+        help="MST threshold factor multiplied by the selected-halo mean separation; default 0.5",
+    )
+    parser.add_argument(
+        "--min-particles",
+        type=_nonnegative_int,
+        default=0,
+        help="Lower inclusive cutoff on member particle count Np; default 0",
     )
     parser.add_argument(
         "--nfiles",
@@ -914,39 +828,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=500,
         help="Number of realization folders to process after numeric sorting; default 500",
     )
-    parser.add_argument(
-        "--with",
-        dest="with_spec",
-        nargs=4,
-        metavar=("TYPE", "RANGE_START", "RANGE_END", "DIFF"),
-        help=(
-            "Overlay one parameter: TYPE=thr uses DIFF linspace samples; "
-            "TYPE=np uses DIFF as an integer particle-count step; "
-            "TYPE=mass splits log10(M) range into DIFF bins."
-        ),
-    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
-    if args.with_spec is None:
-        run_pipeline(args.input, args.mean_sep_factor, nfiles=args.nfiles)
-        return
-
-    with_type, range_start, range_end, diff = args.with_spec
-    try:
-        run_overlay_pipeline(
-            args.input,
-            with_type=with_type,
-            range_start=float(range_start),
-            range_end=float(range_end),
-            diff=int(diff),
-            nfiles=args.nfiles,
-            base_mean_sep_factor=args.mean_sep_factor,
-        )
-    except ValueError as exc:
-        raise SystemExit(f"invalid --with arguments: {exc}") from exc
+    run_pipeline(
+        args.input,
+        args.thr,
+        nfiles=args.nfiles,
+        min_particles=args.min_particles,
+    )
 
 
 if __name__ == "__main__":

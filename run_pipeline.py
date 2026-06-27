@@ -16,12 +16,8 @@ from common_io import read_catalog_data
 
 # Import Analysis Workers
 import HMF_Plot
-import Spatial_Slices_Projection as spatial_slices_projection
 import Halo_Shape as halo_shape
 import TpCF as two_point_cf
-
-# 통합 실행에서 Spatial 슬라이스 플롯을 생성할 파일 수 (출력량 제한; 전 파일 플롯은 standalone 사용)
-SPATIAL_PREVIEW_FILES = 3
 
 def process_single_file(fi, config):
     """
@@ -36,11 +32,8 @@ def process_single_file(fi, config):
     # HMF
     results['HMF'] = HMF_Plot.worker_task(data, fi, config)
 
-    # Spatial Slices (only run for the first few files to save massive plotting overhead)
-    if fi < SPATIAL_PREVIEW_FILES:
-        results['SpatialSlices'] = spatial_slices_projection.worker_task(data, fi, config, config.output_dir("HaloShape_Slices"))
-    else:
-        results['SpatialSlices'] = None
+    # Spatial per-file rendering is disabled; avoid doing output-free work here.
+    results['SpatialSlices'] = None
 
     # Halo Shape
     # we run 'both' tensor mode as default for the unified pipeline
@@ -85,9 +78,14 @@ def main():
         print("\n==================================================")
         print(f"Starting Unified Pipeline for {config.data_dir}")
         print(f"Processing {config.num_files} files with {config.num_workers} workers.")
-        print(f"Spatial slice plots: first {SPATIAL_PREVIEW_FILES} files only (use Spatial_Slices_Projection.py standalone for all files).")
+        print("Spatial projection: disabled in unified pipeline; use Spatial_Slices_Projection.py standalone for accumulated MST statistics.")
         if config.filament_method:
-            print(f"Filament Method: {config.filament_method} (MST Dist: {config.filament_mst_dist}, T-web Th: {config.filament_tweb_th:.1e})")
+            mst_mode = (
+                f"fixed {config.filament_mst_dist:g} Mpc/h"
+                if config.filament_mst_dist > 0
+                else f"thr {config.filament_mst_thr:g} x mean separation"
+            )
+            print(f"Filament Method: {config.filament_method} (MST: {mst_mode}, T-web Th: {config.filament_tweb_th:.1e})")
         print("==================================================")
 
         worker = partial(process_single_file, config=config)

@@ -93,7 +93,7 @@ def test_global_config_rejects_invalid_execution_and_selection_counts(kwargs, me
         ({"line_length_mode": "rms"}, "line_length_mode"),
         ({"line_length_mode": "fixed", "norm_line_length": 0.0}, "norm_line_length"),
         ({"filament_method": "friends-of-friends"}, "filament_method"),
-        ({"filament_mst_mean_sep_factor": 0.0}, "filament_mst_mean_sep_factor"),
+        ({"filament_mst_thr": 0.0}, "filament_mst_thr"),
     ],
 )
 def test_global_config_rejects_invalid_spatial_modes(kwargs, message):
@@ -254,12 +254,11 @@ def test_hmf_is_independent_of_2pcf_min_particles_knob():
     np.testing.assert_array_equal(base, raised)
 
 
-def test_auto_mst_threshold_uses_actual_point_count_not_unfiltered_halo_count():
+def test_auto_mst_threshold_defaults_to_half_mean_separation_and_uses_actual_point_count():
     config = GlobalConfig(
         box_size=100.0,
         filament_method="MST",
         filament_mst_dist=-1.0,
-        filament_mst_mean_sep_factor=1.0,
     )
     pos = np.array(
         [
@@ -281,7 +280,22 @@ def test_auto_mst_threshold_uses_actual_point_count_not_unfiltered_halo_count():
     result = _compute_mst_edges(pos, config, nhalo=64)
 
     threshold = next(iter(result.keys()))
-    assert threshold == pytest.approx(50.0)
+    assert threshold == pytest.approx(25.0)
+
+
+def test_common_cli_uses_thr_for_spatial_auto_mst_and_rejects_removed_mean_sep_name():
+    parser = setup_common_argparse("test")
+
+    args = parser.parse_args(["--thr", "0.3"])
+    config = GlobalConfig(
+        filament_mst_thr=args.filament_mst_thr,
+        filament_mst_dist=-1.0,
+    )
+
+    assert config.filament_mst_thr == pytest.approx(0.3)
+    assert not hasattr(args, "filament_mst_mean_sep_factor")
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--filament-mst-mean-sep-factor", "0.3"])
 
 
 def test_mst_positions_are_wrapped_into_periodic_box_before_kdtree():
@@ -329,7 +343,7 @@ def test_mst_realization_uses_all_halos_and_mean_separation_threshold(tmp_path):
 
     stats = MST.process_catalog_path(
         catalog_path,
-        mean_sep_factor=0.1,
+        thr=0.1,
         box_size=100.0,
         grid_size=100,
         particle_mass=10.0,
@@ -359,7 +373,7 @@ def test_mst_skeleton_alignment_uses_adjacent_edges_at_shared_nodes(tmp_path):
 
     stats = MST.process_catalog_path(
         catalog_path,
-        mean_sep_factor=0.2,
+        thr=0.2,
         box_size=10.0,
         grid_size=10,
         particle_mass=1.0,
@@ -447,81 +461,65 @@ def test_mst_ensemble_averages_alignment_mean_by_node_count():
     np.testing.assert_allclose(averaged, [0.4, 0.8])
 
 
-def test_mst_with_specs_validate_ranges_and_generate_type_specific_variants():
+def test_mst_cli_accepts_threshold_and_particle_cutoff_independently():
     import MST
 
-    thr_specs = MST.build_with_specs("thr", 0.3, 1.0, 7, base_mean_sep_factor=0.5)
-    np_specs = MST.build_with_specs("np", 0.0, 1000.0, 10, base_mean_sep_factor=0.5)
-    mass_specs = MST.build_with_specs("mass", 11.0, 16.0, 5, base_mean_sep_factor=0.5)
+    args = MST.parse_args(
+        [
+            "--input",
+            "data/FoF_R",
+            "--thr",
+            "0.3",
+            "--min-particles",
+            "100",
+            "--nfiles",
+            "2",
+        ]
+    )
 
-    assert len(thr_specs) == 7
-    assert thr_specs[0].mean_sep_factor == pytest.approx(0.3)
-    assert thr_specs[-1].mean_sep_factor == pytest.approx(1.0)
-    assert len(np_specs) == 10
-    assert [spec.min_particles for spec in np_specs] == list(range(0, 1000, 100))
-    assert [spec.mass_log_range for spec in mass_specs] == [
-        (11.0, 12.0),
-        (12.0, 13.0),
-        (13.0, 14.0),
-        (14.0, 15.0),
-        (15.0, 16.0),
-    ]
-    with pytest.raises(ValueError, match="divisible"):
-        MST.build_with_specs("np", 0.0, 1000.0, 300, base_mean_sep_factor=0.5)
-    with pytest.raises(ValueError, match="diff"):
-        MST.build_with_specs("thr", 0.3, 1.0, 1, base_mean_sep_factor=0.5)
+    assert args.thr == pytest.approx(0.3)
+    assert not hasattr(args, "mean_sep_factor")
+    assert args.min_particles == 100
+    assert args.nfiles == 2
+    assert MST._default_output_dir(Path("FoF_R"), 0.3, 100) == Path(
+        "output/FoF_R/MST/thr0.3_pN100"
+    )
 
 
-def test_mst_mass_selection_treats_final_upper_edge_as_open(tmp_path):
+def test_mst_cli_rejects_removed_with_option():
+    import MST
+
+    with pytest.raises(SystemExit):
+        MST.parse_args(
+            ["--input", "data/FoF_R", "--with", "thr", "0.3", "1", "8"]
+        )
+    with pytest.raises(SystemExit):
+        MST.parse_args(
+            ["--input", "data/FoF_R", "--mean-sep-factor", "0.3"]
+        )
+
+
+def test_mst_particle_count_cutoff_is_lower_inclusive(tmp_path):
     import MST
 
     catalog_path = tmp_path / "FoF_R" / "resR0" / CATALOG_NAME
-    rows = np.zeros((4, 98), dtype="<f4")
-    rows[:, 0] = [1.0e5, 1.0e5, 1.0e5, 1.0e6]
-    rows[:, 1:4] = [[0, 0, 0], [1, 0, 0], [2, 0, 0], [50, 0, 0]]
+    rows = np.zeros((5, 98), dtype="<f4")
+    rows[:, 0] = [20, 99, 100, 101, 102]
+    rows[:, 1:4] = [[50, 0, 0], [60, 0, 0], [0, 0, 0], [1, 0, 0], [2, 0, 0]]
     _write_catalog(catalog_path, rows)
 
     stats = MST.process_catalog_path(
         catalog_path,
-        mean_sep_factor=0.1,
+        thr=0.1,
         box_size=100.0,
         grid_size=100,
-        particle_mass=1.0e10,
-        mass_log_range=(15.0, 16.0),
+        particle_mass=1.0,
+        min_particles=100,
     )
 
     assert stats is not None
     assert stats.n_halos == 3
     np.testing.assert_array_equal(stats.node_count, [3.0])
-
-
-def test_mst_overlay_pipeline_writes_type_specific_alignment_plot(tmp_path):
-    import MST
-
-    input_dir = tmp_path / "FoF_R"
-    for idx in range(2):
-        rows = np.zeros((3, 98), dtype="<f4")
-        rows[:, 0] = [2, 2, 2]
-        rows[:, 1:4] = [[0, 0, 0], [1, 0, 0], [2, 0, 0]]
-        _write_catalog(input_dir / f"resR{idx}" / CATALOG_NAME, rows)
-
-    out_path = MST.run_overlay_pipeline(
-        input_dir,
-        with_type="np",
-        range_start=0.0,
-        range_end=1.0,
-        diff=1,
-        nfiles=None,
-        output_dir=tmp_path / "out",
-        box_size=100.0,
-        grid_size=100,
-        particle_mass=10.0,
-        plot_dpi=50,
-        use_multiprocessing=False,
-    )
-
-    assert out_path.name == "MST_skeleton_alignment_mean_cos_by_node_count_with_np_0_1_bins1.png"
-    assert out_path.is_file()
 
 
 def test_mst_pipeline_writes_ensemble_pdf_and_node_mass_plots(tmp_path):
@@ -536,7 +534,7 @@ def test_mst_pipeline_writes_ensemble_pdf_and_node_mass_plots(tmp_path):
 
     out_dir = MST.run_pipeline(
         input_dir,
-        mean_sep_factor=0.1,
+        thr=0.1,
         nfiles=None,
         output_dir=tmp_path / "out",
         box_size=100.0,
@@ -779,13 +777,13 @@ def test_qq_only_render_does_not_claim_eulerian_tweb_overlay(monkeypatch, tmp_pa
 def test_spatial_output_estimate_skips_duplicate_single_slice_fullbox():
     assert spatial.estimated_pngs_per_file(
         GlobalConfig(num_slices=1, tensor_type="xx")
-    ) == 3
+    ) == 0
     assert spatial.estimated_pngs_per_file(
         GlobalConfig(num_slices=2, tensor_type="xx")
-    ) == 9
+    ) == 0
     assert spatial.estimated_pngs_per_file(
         GlobalConfig(num_slices=1, tensor_type="both")
-    ) == 6
+    ) == 0
 
 
 def test_spatial_output_suffix_records_render_defining_settings():
@@ -806,6 +804,7 @@ def test_spatial_output_suffix_records_render_defining_settings():
     assert "ns4" in suffix
     assert "box120" in suffix
     assert "grid512" in suffix
+    assert "thr0.5" in suffix
     assert "line-fixed2.5" in suffix
     assert "tweb7.5e-12" in suffix
 
@@ -834,6 +833,29 @@ def test_spatial_catalog_suffix_excludes_render_only_settings():
         render_variant
     )
     assert spatial.spatial_output_suffix(base) != spatial.spatial_output_suffix(
+        render_variant
+    )
+
+
+def test_spatial_catalog_suffix_tracks_mst_threshold_but_not_render_only_settings():
+    base = GlobalConfig(
+        slice_min_particles=40,
+        filament_mst_dist=-1.0,
+        filament_mst_thr=0.5,
+        line_length_mode="uniform",
+    )
+    threshold_variant = dataclasses.replace(base, filament_mst_thr=0.3)
+    render_variant = dataclasses.replace(
+        base,
+        line_length_mode="fixed",
+        norm_line_length=2.5,
+        filament_tweb_th=7.5e-12,
+    )
+
+    assert spatial.spatial_catalog_suffix(base) != spatial.spatial_catalog_suffix(
+        threshold_variant
+    )
+    assert spatial.spatial_catalog_suffix(base) == spatial.spatial_catalog_suffix(
         render_variant
     )
 
@@ -888,6 +910,24 @@ def test_spatial_standalone_dry_run_validates_every_data_dir(monkeypatch, tmp_pa
 
     assert exc_info.value.code == 0
     assert calls == [[config_e, config_r]]
+
+
+def test_unified_pipeline_skips_disabled_spatial_projection_worker(monkeypatch):
+    import run_pipeline
+
+    class FakeCatalog:
+        particles = np.array([100.0])
+
+    monkeypatch.setattr(run_pipeline, "read_catalog_data", lambda fi, config: FakeCatalog())
+    monkeypatch.setattr(run_pipeline.HMF_Plot, "worker_task", lambda *args: "hmf")
+    monkeypatch.setattr(run_pipeline.halo_shape, "worker_task", lambda *args: "shape")
+
+    _, results = run_pipeline.process_single_file(0, GlobalConfig())
+
+    assert not hasattr(run_pipeline, "spatial_slices_projection")
+    assert results["SpatialSlices"] is None
+    assert results["HMF"] == "hmf"
+    assert results["HaloShape"] == "shape"
 
 
 @pytest.mark.skip(reason="Per-file MST CSV export is disabled per user request")
@@ -1284,6 +1324,67 @@ def test_shape_overlay_rejects_mixed_bins_or_selection():
         shape.validate_shape_overlay_configs(
             [base, dataclasses.replace(base, shape_min_particles=200)]
         )
+
+
+def test_halo_shape_both_mode_uses_each_tensor_valid_sample_not_intersection():
+    valid = np.diag([1.0, 2.0, 3.0]).reshape(1, 9)
+    invalid = np.diag([1.0, 1.0, 0.0]).reshape(1, 9)
+
+    class FakeCatalog:
+        def __init__(self, mask=None):
+            idx = np.arange(2) if mask is None else np.where(mask)[0]
+            self.particles = np.array([100.0, 100.0])[idx]
+            self.xx_flat = np.concatenate([valid, invalid], axis=0)[idx]
+            self.qq_flat = np.concatenate([invalid, valid], axis=0)[idx]
+
+        def __len__(self):
+            return len(self.particles)
+
+        def __getitem__(self, key):
+            if isinstance(key, np.ndarray) and key.dtype == bool:
+                return FakeCatalog(key)
+            raise TypeError(key)
+
+    result = shape.worker_task(
+        FakeCatalog(),
+        0,
+        GlobalConfig(particle_mass=1.0e10, shape_min_particles=100),
+        "both",
+    )
+
+    assert result is not None
+    assert result["hist_xx_s"].sum() == pytest.approx(1.0)
+    assert result["hist_qq_s"].sum() == pytest.approx(1.0)
+
+
+def test_halo_shape_both_mode_handles_one_sided_valid_tensor_sample():
+    valid = np.diag([1.0, 2.0, 3.0]).reshape(1, 9)
+    invalid = np.diag([1.0, 1.0, 0.0]).reshape(1, 9)
+
+    class FakeCatalog:
+        particles = np.array([100.0])
+        xx_flat = invalid
+        qq_flat = valid
+
+        def __len__(self):
+            return len(self.particles)
+
+        def __getitem__(self, key):
+            if isinstance(key, np.ndarray) and key.dtype == bool:
+                return self
+            raise TypeError(key)
+
+    result = shape.worker_task(
+        FakeCatalog(),
+        0,
+        GlobalConfig(particle_mass=1.0e10, shape_min_particles=100),
+        "both",
+    )
+
+    assert result is not None
+    assert result["hist_xx_s"].sum() == pytest.approx(0.0)
+    assert result["hist_qq_s"].sum() == pytest.approx(1.0)
+    assert np.isnan(result["mean_xx_s"]).all()
 
 
 def test_halo_shape_standalone_dry_run_validates_and_exits(monkeypatch, tmp_path):

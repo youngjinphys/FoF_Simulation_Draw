@@ -72,6 +72,11 @@ def spatial_catalog_suffix(config: GlobalConfig) -> str:
         f"box{_numeric_token(config.box_size)}",
         f"grid{config.grid_size}",
     ]
+    if config.filament_method in {"MST", "all"}:
+        if config.filament_mst_dist < 0:
+            parts.append(f"thr{_numeric_token(config.filament_mst_thr)}")
+        else:
+            parts.append(f"mstDist{_numeric_token(config.filament_mst_dist)}")
     return "_" + "_".join(parts)
 
 
@@ -261,13 +266,14 @@ def _component_catalog(pos, mst, labels, counts_by_label, box_size, num_slices, 
         spans = [len(np.unique((pos[idx][:, k] // slab_w).astype(int))) for k in range(3)]
         
         if masses is not None:
-            comp_masses = np.asarray(masses[idx], dtype=np.float32)
+            # float64 (not float32) to match MST.py's mass statistics exactly.
+            comp_masses = np.asarray(masses[idx], dtype=np.float64)
             mean_m = float(np.mean(comp_masses))
             max_m = float(np.max(comp_masses))
             vals, c = np.unique(comp_masses, return_counts=True)
             mode_m = float(vals[np.argmax(c)])
         else:
-            comp_masses = np.empty(0, dtype=np.float32)
+            comp_masses = np.empty(0, dtype=np.float64)
             mean_m = max_m = mode_m = np.nan
 
         # comp_masses keeps every member-halo mass so downstream statistics can
@@ -303,7 +309,7 @@ def _compute_mst_edges(pos, config, nhalo=None, verbose_label="", masses=None):
 
         if config.filament_mst_dist < 0:
             mean_sep = config.box_size / (n_points ** (1/3))
-            th = mean_sep * config.filament_mst_mean_sep_factor
+            th = mean_sep * config.filament_mst_thr
         else:
             th = config.filament_mst_dist
 
@@ -718,10 +724,6 @@ def worker_task(data, fn: int, config: GlobalConfig, base_output_dir: str):
         return False, None
     valid_data_all = data
     
-    # Organize outputs into folder based on realization name (Disabled per user request)
-    # realization_dir = os.path.join(base_output_dir, f"{config.data_prefix}{fn}")
-    # os.makedirs(realization_dir, exist_ok=True)
-
     mask = valid_data_all.particles >= config.slice_min_particles
     valid_data = valid_data_all[mask]
     num_valid = valid_data.shape[0]
@@ -729,19 +731,19 @@ def worker_task(data, fn: int, config: GlobalConfig, base_output_dir: str):
     if num_valid == 0:
         return False, None
 
-    NUM_SLICES = config.num_slices
-    catalog_suffix = spatial_catalog_suffix(config)
-
     # ---------------------------------------------------------------------
     # Global MST Computation (full 3D realization; slabs only clip display)
     # ---------------------------------------------------------------------
     tensors_to_plot = ["xx", "qq"] if config.tensor_type == "both" else [config.tensor_type]
-    want_xx = "xx" in tensors_to_plot
-    want_qq = "qq" in tensors_to_plot
 
+    # Cast to float64 BEFORE scaling: catalog positions are float32 and, under
+    # NumPy's NEP 50 promotion, ``float32_array * python_float`` stays float32,
+    # which would silently lose ~1e-7 of precision relative to MST.py (which
+    # diagonalises shapes in float64). Widening first keeps the two pipelines
+    # numerically consistent.
     f_pos_by_tensor = {
-        "xx": valid_data.positions * config.coord_scale,
-        "qq": valid_data.pos_lagrangian * config.coord_scale,
+        "xx": valid_data.positions.astype(np.float64) * config.coord_scale,
+        "qq": valid_data.pos_lagrangian.astype(np.float64) * config.coord_scale,
     }
     halo_masses = valid_data.particles.astype(np.float64) * config.particle_mass
     mst_edges_by_tensor = {
@@ -754,210 +756,8 @@ def worker_task(data, fn: int, config: GlobalConfig, base_output_dir: str):
         for t_type in tensors_to_plot
     }
 
-    # Component catalogs to CSV + consistent skeleton color scale per file
-    comp_vmax = 4.0
-    csv_header = (
-        "comp_id,n_nodes,diameter_mpc_per_h,extent_x_mpc_per_h,"
-        "extent_y_mpc_per_h,extent_z_mpc_per_h,span_slabs_x,span_slabs_y,"
-        "span_slabs_z,total_edge_len_mpc_per_h,mean_mass_msun_per_h,"
-        "max_mass_msun_per_h,mode_mass_msun_per_h,shape_s,shape_q,shape_t"
-    )
-    for t_type, mst_dict in mst_edges_by_tensor.items():
-        for th, payload in mst_dict.items():
-            if payload is None or not payload["catalog"]:
-                continue
-            comp_vmax = max(comp_vmax, payload["catalog"][0][1])
-            
-            # (Disabled per user request: 파일이 너무 많이 생성되는 것을 방지하기 위해 개별 파일 CSV 저장을 끕니다)
-            # thr_dir = os.path.join(realization_dir, f"thr_{_numeric_token(th)}")
-            # os.makedirs(thr_dir, exist_ok=True)
-            # 
-            # threshold_token = _numeric_token(th)
-            # csv_name = (
-            #     f"mst_components_{config.data_prefix}{fn}_{t_type}"
-            #     f"_th{threshold_token}{catalog_suffix}.csv"
-            # )
-            # csv_header = "label,n_nodes,vol_vx,span_x,span_y,span_z,len_MST,len_MST_max,len_MST_mode,mean_mass,max_mass,mode_mass"
-            # np.savetxt(os.path.join(thr_dir, csv_name),
-            #            np.array(payload["catalog"], dtype=np.float64),
-            #            delimiter=",", header=csv_header, comments="",
-            #            fmt=["%d", "%d", "%.3f", "%.3f", "%.3f", "%.3f", "%d", "%d", "%d", "%.3f", "%.3f", "%.3f", "%.3f"])
-
-    # ---------------------------------------------------------------------
-    # Per-halo geometry is slice-independent: compute once, reuse across slices.
-    # Only the requested tensor(s) are diagonalized; the unused panel's arrays
-    # are never indexed (their loop blocks are gated on want_xx/want_qq).
-    coords_E = (valid_data.positions * config.coord_scale) % config.box_size
-    coords_L = (valid_data.pos_lagrangian * config.coord_scale) % config.box_size
-    if want_xx:
-        triax_xx_all, valid_xx_all, xx_mats = _tensor_props_batch(valid_data.xx_flat)
-    else:
-        triax_xx_all = valid_xx_all = xx_mats = None
-    if want_qq:
-        triax_qq_all, valid_qq_all, qq_mats = _tensor_props_batch(valid_data.qq_flat)
-    else:
-        triax_qq_all = valid_qq_all = qq_mats = None
-    particles_all = valid_data.particles.astype(np.float64)
-
-    if want_xx and config.filament_method in ["T-web", "all"]:
-        tide_evals = valid_data.lambda_tide_catalog
-        th_tweb = config.filament_tweb_th
-        is_tweb_node, l3_max = _tweb_selection(tide_evals, th_tweb)
-    else:
-        tide_evals = np.zeros((num_valid, 3))
-        is_tweb_node = np.zeros(num_valid, dtype=bool)
-        l3_max = 1.0
-
-    def add_line(l_list, c1, c2, t_mat, idx1, idx2, n_particles, tensor_type):
-        # The major axis of the 2D projected ellipse is NOT the 2D projection
-        # of the 3D major axis. We must diagonalize the 2x2 projected shape
-        # tensor (= marginal covariance of the projected mass distribution).
-        projected = _projected_major_axis(t_mat, idx1, idx2)
-        if projected is None:
-            return
-        major_2d, lam2d_max = projected
-
-        if config.line_length_mode == "fixed":
-            # Equal-length orientation field: variable lengths would visually
-            # overweight massive halos when only alignments are of interest.
-            L_major = config.norm_line_length
-        else:
-            # "uniform": physical projected major axis in Mpc/h. Stored
-            # tensors are box-normalized; xx is particle-summed (extra 1/Np),
-            # qq is particle-averaged. sigma = projected RMS half-length
-            # along the major direction; for a uniform ellipsoid the
-            # silhouette semi-axis equals sqrt(5)*sigma exactly
-            # (projection-invariant, by the affine-map argument), so this
-            # draws the full visible major axis. qq lines are
-            # Lagrangian-patch sizes, meaningful only on the q-space panels
-            # where they are drawn.
-            denom = float(n_particles) if tensor_type == "xx" else 1.0
-            sigma = config.box_size * np.sqrt(lam2d_max / denom)
-            L_major = 2.0 * np.sqrt(5.0) * sigma
-
-        L2 = L_major / 2.0
-        p1_base = (c1 - major_2d[0] * L2, c2 - major_2d[1] * L2)
-        p2_base = (c1 + major_2d[0] * L2, c2 + major_2d[1] * L2)
-
-        for dy in [-config.box_size, 0.0, config.box_size]:
-            for dz in [-config.box_size, 0.0, config.box_size]:
-                p1 = (p1_base[0] + dy, p1_base[1] + dz)
-                p2 = (p2_base[0] + dy, p2_base[1] + dz)
-
-                if max(p1[0], p2[0]) >= 0 and min(p1[0], p2[0]) <= config.box_size and \
-                   max(p1[1], p2[1]) >= 0 and min(p1[1], p2[1]) <= config.box_size:
-                    l_list.append([p1, p2])
-
-    cmap_triax = plt.cm.RdYlBu_r
-    def render_views(bounds, view_tag, slice_label):
-        """Build scatter/line/skeleton data for one slab (or the full box)
-        and save the three projection panels per requested tensor."""
-        lo, hi = bounds
-        full_box = (lo <= 0.0) and (hi >= config.box_size)
-
-        counts = {"xx": [0, 0, 0], "qq": [0, 0, 0]}
-        scatters = {"xx": [[], [], []], "qq": [[], [], []]}
-        axlines = {"xx": [[], [], []], "qq": [[], [], []]}
-        fil_nodes = [[], [], []]
-
-        panels = [(1, 2), (0, 2), (0, 1)]  # drawn coords per slab axis X,Y,Z
-
-        for i in range(num_valid):
-            cE = coords_E[i]
-            cL = coords_L[i]
-            for ax_i in range(3):
-                d1, d2 = panels[ax_i]
-                if want_qq and lo <= cL[ax_i] < hi:
-                    if valid_qq_all[i]:
-                        counts["qq"][ax_i] += 1
-                        scatters["qq"][ax_i].append((cL[d1], cL[d2], triax_qq_all[i]))
-                        add_line(axlines["qq"][ax_i], cL[d1], cL[d2], qq_mats[i],
-                                 d1, d2, particles_all[i], "qq")
-                if want_xx and lo <= cE[ax_i] < hi:
-                    if valid_xx_all[i]:
-                        counts["xx"][ax_i] += 1
-                        scatters["xx"][ax_i].append((cE[d1], cE[d2], triax_xx_all[i]))
-                        add_line(axlines["xx"][ax_i], cE[d1], cE[d2], xx_mats[i],
-                                 d1, d2, particles_all[i], "xx")
-                    if is_tweb_node[i]:
-                        fil_nodes[ax_i].append((cE[d1], cE[d2], tide_evals[i, 2]))
-
-        panel_meta = [("X", "Y (Mpc/h)", "Z (Mpc/h)"),
-                      ("Y", "X (Mpc/h)", "Z (Mpc/h)"),
-                      ("Z", "X (Mpc/h)", "Y (Mpc/h)")]
-
-        for t_type in tensors_to_plot:
-            mst_dict = mst_edges_by_tensor[t_type]
-            has_tweb = (
-                t_type == "xx"
-                and config.filament_method in ["T-web", "all"]
-            )
-            output_suffix = spatial_output_suffix(config, t_type)
-            for mst_th, payload in mst_dict.items():
-                fil_suffix = ""
-                fil_title_parts = []
-                if payload is not None:
-                    fil_title_parts.append(f"MST thr={mst_th:.2f}")
-                    fil_suffix += f"_Filament_MST_thr{_numeric_token(mst_th)}"
-                if has_tweb:
-                    fil_title_parts.append("T-web")
-                    fil_suffix += "_Tweb"
-                current_fil_title = f" ({', '.join(fil_title_parts)})" if fil_title_parts else ""
-                file_label = f"{config.data_prefix}{fn} {slice_label}{current_fil_title}"
-
-                fil_lines_data = []
-                for ax_i in range(3):
-                    if payload is None:
-                        fil_lines_data.append(([], [], []))
-                    elif full_box:
-                        fil_lines_data.append(_project_edges(payload["edges"], payload["sizes"], payload.get("comp_ids", []), ax_i))
-                    else:
-                        fil_lines_data.append(_project_edges(payload["edges"], payload["sizes"], payload.get("comp_ids", []), ax_i, lo, hi))
-
-                scatter_data = [
-                    (scatters[t_type][ax_i], panel_meta[ax_i][0], panel_meta[ax_i][1],
-                     panel_meta[ax_i][2], counts[t_type][ax_i])
-                    for ax_i in range(3)
-                ]
-                nodes = fil_nodes if has_tweb else [[], [], []]
-                thr_dir = os.path.join(
-                    realization_dir, f"thr_{_numeric_token(mst_th)}"
-                )
-                os.makedirs(thr_dir, exist_ok=True)
-                out_name = (f"halo_{view_tag}_{config.data_prefix}{fn}"
-                            f"{fil_suffix}_{t_type}{output_suffix}.png")
-                shape_name = "Eulerian Shape" if t_type == "xx" else "Lagrangian Shape"
-                make_3panel_plot_scatter(
-                    scatter_data,
-                    axlines[t_type],
-                    config,
-                    cmap_triax,
-                    f"{file_label} ({shape_name}, {t_type.upper()})",
-                    "Triaxiality (valid-tensor halo markers)",
-                    os.path.join(thr_dir, out_name),
-                    bounds,
-                    fil_lines_data,
-                    nodes,
-                    with_lines=True,
-                    l3_max=l3_max,
-                    comp_vmax=comp_vmax,
-                )
-
-    # Per-slab views (global MST clipped to each slab)
-    # Disabled per user request (슬라이스 그래프 그리지 않음)
-    # if config.num_slices > 0:
-    #     for col in range(config.num_slices):
-    #         t0 = time.time()
-    #         bounds = _slice_physical_bounds(config, col)
-    #         render_views(bounds, f"slices_slice{col+1}of{config.num_slices}", f"Slice {col+1}/{config.num_slices}")
-    #         print(f"File {fn} Slice {col+1}: done in {time.time() - t0:.1f}s.", flush=True)
-    #
-    #     if config.num_slices != 1:
-    #         t0 = time.time()
-    #         render_views((0.0, config.box_size), "fullbox", "Full box")
-    #         print(f"File {fn} Full box: done in {time.time() - t0:.1f}s.", flush=True)
-            
-    # Return the extracted catalogs for global accumulation
+    # Per-file projection rendering is intentionally disabled; this worker now
+    # returns only the global MST component catalogs used by accumulated plots.
     return True, mst_edges_by_tensor
 
 # -------------------------------------------------------------------------
@@ -971,10 +771,8 @@ def process_single_file_helper(args_tuple):
 
 
 def estimated_pngs_per_file(config: GlobalConfig) -> int:
-    """Estimate outputs for the common one-threshold rendering path."""
-    n_tensors = 2 if config.tensor_type == "both" else 1
-    view_count = config.num_slices + (0 if config.num_slices == 1 else 1)
-    return view_count * 3 * n_tensors
+    """Per-file projection rendering is disabled; only accumulated plots are made."""
+    return 0
 
 
 def run_spatial_for_config(config: GlobalConfig):
@@ -982,13 +780,11 @@ def run_spatial_for_config(config: GlobalConfig):
     os.makedirs(output_dir, exist_ok=True)
 
     t0 = time.time()
-    figs_per_file = estimated_pngs_per_file(config)
     dataset_label = os.path.basename(config.data_dir.rstrip("/"))
     print("\n==================================================")
     print(f"Running Spatial Slices Projection standalone for {config.data_dir}")
     print(f"Processing {config.num_files} files with {config.num_workers} workers.")
-    print(f"[주의] 예상 출력 규모: 파일당 ~{figs_per_file}개, 총 ~{config.num_files * figs_per_file:,}개 PNG "
-          f"(dpi={config.plot_dpi}). --nfiles/--num-slices/--plot-dpi로 조절하세요.")
+    print("Per-file projection rendering: disabled; accumulated MST statistics only.")
     print("==================================================")
 
     tasks = [(fi, config, output_dir) for fi in range(config.num_files)]

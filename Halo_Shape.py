@@ -49,6 +49,9 @@ def _axis_ratios(tensor):
     valid = (ok & np.isfinite(s) & np.isfinite(q) & np.isfinite(T)
              & (s > 0) & (s <= q + 1e-6) & (q <= 1 + 1e-6)
              & (T >= -1e-6) & (T <= 1 + 1e-6))
+    s[valid] = np.clip(s[valid], 0.0, 1.0)
+    q[valid] = np.clip(q[valid], 0.0, 1.0)
+    T[valid] = np.clip(T[valid], 0.0, 1.0)
     return s, q, T, valid
 
 
@@ -189,42 +192,71 @@ def worker_task(data: np.ndarray, fn: int, config: GlobalConfig, tensor_type: st
         qq = _symmetrise(sel.qq_flat)
         sx, qx, Tx, vx = _axis_ratios(xx)
         sq, qq_, Tq, vq = _axis_ratios(qq)
-        
-        both = vx & vq
-        if both.sum() == 0:
-            return None
-            
-        lm = log_mass[both]
-        sx, qx, Tx = sx[both], qx[both], Tx[both]
-        sq, qq_, Tq = sq[both], qq_[both], Tq[both]
-        
-        hist_xx_s, _, _ = np.histogram2d(lm, sx, bins=[mass_edges, shape_edges])
-        hist_xx_q, _, _ = np.histogram2d(lm, qx, bins=[mass_edges, shape_edges])
-        hist_xx_T, _, _ = np.histogram2d(lm, Tx, bins=[mass_edges, shape_edges])
-        
-        hist_qq_s, _, _ = np.histogram2d(lm, sq, bins=[mass_edges, shape_edges])
-        hist_qq_q, _, _ = np.histogram2d(lm, qq_, bins=[mass_edges, shape_edges])
-        hist_qq_T, _, _ = np.histogram2d(lm, Tq, bins=[mass_edges, shape_edges])
-        
-        mean_xx_s, _, _ = binned_statistic(lm, sx, statistic='mean', bins=mass_edges)
-        mean_xx_q, _, _ = binned_statistic(lm, qx, statistic='mean', bins=mass_edges)
-        mean_xx_T, _, _ = binned_statistic(lm, Tx, statistic='mean', bins=mass_edges)
 
-        mean_qq_s, _, _ = binned_statistic(lm, sq, statistic='mean', bins=mass_edges)
-        mean_qq_q, _, _ = binned_statistic(lm, qq_, statistic='mean', bins=mass_edges)
-        mean_qq_T, _, _ = binned_statistic(lm, Tq, statistic='mean', bins=mass_edges)
-        
-        mean_lm, _, _ = binned_statistic(lm, lm, statistic='mean', bins=mass_edges)
-        
-        counts, _ = np.histogram(lm, bins=mass_edges)
+        # This plot compares marginal shape distributions, not per-halo
+        # xx-minus-qq differences. Each tensor therefore uses its own valid
+        # sample instead of being filtered by the other tensor's validity.
+        if vx.sum() == 0 and vq.sum() == 0:
+            return None
+
+        def tensor_summary(valid, s_vals, q_vals, t_vals):
+            if valid.sum() == 0:
+                n_mass = len(mass_edges) - 1
+                n_shape = len(shape_edges) - 1
+                return (
+                    np.zeros(n_mass, dtype=int),
+                    np.zeros((n_mass, n_shape), dtype=np.float64),
+                    np.zeros((n_mass, n_shape), dtype=np.float64),
+                    np.zeros((n_mass, n_shape), dtype=np.float64),
+                    np.full(n_mass, np.nan, dtype=np.float64),
+                    np.full(n_mass, np.nan, dtype=np.float64),
+                    np.full(n_mass, np.nan, dtype=np.float64),
+                    np.full(n_mass, np.nan, dtype=np.float64),
+                )
+            lm = log_mass[valid]
+            s_vals = s_vals[valid]
+            q_vals = q_vals[valid]
+            t_vals = t_vals[valid]
+            counts, _ = np.histogram(lm, bins=mass_edges)
+            hist_s, _, _ = np.histogram2d(lm, s_vals, bins=[mass_edges, shape_edges])
+            hist_q, _, _ = np.histogram2d(lm, q_vals, bins=[mass_edges, shape_edges])
+            hist_T, _, _ = np.histogram2d(lm, t_vals, bins=[mass_edges, shape_edges])
+            mean_s, _, _ = binned_statistic(lm, s_vals, statistic='mean', bins=mass_edges)
+            mean_q, _, _ = binned_statistic(lm, q_vals, statistic='mean', bins=mass_edges)
+            mean_T, _, _ = binned_statistic(lm, t_vals, statistic='mean', bins=mass_edges)
+            mean_lm, _, _ = binned_statistic(lm, lm, statistic='mean', bins=mass_edges)
+            return counts, hist_s, hist_q, hist_T, mean_s, mean_q, mean_T, mean_lm
+
+        (
+            counts_xx,
+            hist_xx_s,
+            hist_xx_q,
+            hist_xx_T,
+            mean_xx_s,
+            mean_xx_q,
+            mean_xx_T,
+            mean_xx_lm,
+        ) = tensor_summary(vx, sx, qx, Tx)
+        (
+            counts_qq,
+            hist_qq_s,
+            hist_qq_q,
+            hist_qq_T,
+            mean_qq_s,
+            mean_qq_q,
+            mean_qq_T,
+            mean_qq_lm,
+        ) = tensor_summary(vq, sq, qq_, Tq)
         
         return {
-            'counts': counts,
+            'counts': np.maximum(counts_xx, counts_qq),
+            'counts_xx': counts_xx,
+            'counts_qq': counts_qq,
             'hist_xx_s': hist_xx_s, 'hist_xx_q': hist_xx_q, 'hist_xx_T': hist_xx_T,
             'hist_qq_s': hist_qq_s, 'hist_qq_q': hist_qq_q, 'hist_qq_T': hist_qq_T,
             'mean_xx_s': mean_xx_s, 'mean_xx_q': mean_xx_q, 'mean_xx_T': mean_xx_T,
             'mean_qq_s': mean_qq_s, 'mean_qq_q': mean_qq_q, 'mean_qq_T': mean_qq_T,
-            'mean_xx_lm': mean_lm, 'mean_qq_lm': mean_lm,
+            'mean_xx_lm': mean_xx_lm, 'mean_qq_lm': mean_qq_lm,
         }
 
 
