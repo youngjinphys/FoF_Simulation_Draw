@@ -1,9 +1,26 @@
+# Python bytecode and caches
 __pycache__/
 *.py[cod]
 .pytest_cache/
-.DS_Store
-.agents
-.claude
-.vscode
-output/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local environments
+.venv/
+venv/
+env/
+
+# Project data and generated outputs
 data/
+output/
+
+# Editor, OS, and local agent files
+.DS_Store
+.idea/
+.vscode/
+.agents/
+.claude/
+*.swp
+*~
