@@ -32,6 +32,9 @@ def process_single_file(fi, config):
     # HMF
     results['HMF'] = HMF_Plot.worker_task(data, fi, config)
 
+    # Spatial per-file rendering is disabled; retain the explicit result contract.
+    results['SpatialSlices'] = None
+
     # Halo Shape
     # we run 'both' tensor mode as default for the unified pipeline
     results['HaloShape'] = halo_shape.worker_task(data, fi, config, 'both')
