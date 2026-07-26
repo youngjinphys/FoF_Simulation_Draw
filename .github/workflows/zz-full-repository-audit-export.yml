@@ -1,40 +1,86 @@
 name: One-shot full repository audit export
+
 on:
   push:
     branches: [main]
-    paths: [".github/workflows/zz-full-repository-audit-export.yml"]
+    paths:
+      - ".github/workflows/zz-full-repository-audit-export.yml"
+
 permissions:
   contents: read
   statuses: write
+
+concurrency:
+  group: full-repository-audit-export-main
+  cancel-in-progress: false
+
 jobs:
   export:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 180
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: {fetch-depth: 0}
-      - shell: bash
+      - name: Checkout exact triggering main state
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - name: Publish run identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUDIT_STATE: pending
+        shell: bash
         run: |
-          set -euo pipefail; mkdir -p audit-export; git archive --format=tar.gz --output=audit-export/repository-main.tar.gz "${GITHUB_SHA}"
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,urllib.request
+          repo=os.environ["GITHUB_REPOSITORY"]; sha=os.environ["GITHUB_SHA"]; run_id=os.environ["GITHUB_RUN_ID"]; state=os.environ["AUDIT_STATE"]
+          payload=json.dumps({"state":state,"context":"full-repository-audit-export","description":f"run_id={run_id}; state={state}","target_url":f"https://github.com/{repo}/actions/runs/{run_id}"}).encode()
+          req=urllib.request.Request(f"https://api.github.com/repos/{repo}/statuses/{sha}",data=payload,method="POST",headers={"Authorization":f"Bearer {os.environ['GH_TOKEN']}","Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28","Content-Type":"application/json"})
+          with urllib.request.urlopen(req) as response:
+              if response.status != 201: raise SystemExit(response.status)
+          PY
+      - name: Build exact tracked-tree export and inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p audit-export
+          git archive --format=tar.gz --output=audit-export/repository-main.tar.gz "${GITHUB_SHA}"
           python3 - <<'PY'
           import hashlib,json,os,subprocess
           from pathlib import Path
-          ps=subprocess.check_output(["git","ls-files","-z"]).split(b"\0"); fs=[]; total=0
-          for r in ps:
-              if not r: continue
-              p=r.decode("utf-8","surrogateescape"); d=Path(p).read_bytes(); total+=len(d); fs.append({"path":p,"bytes":len(d),"sha256":hashlib.sha256(d).hexdigest(),"nul_bytes":d.count(b"\0"),"line_breaks":d.count(b"\n")})
-          Path("audit-export/repository-inventory.json").write_text(json.dumps({"schema":"full-repository-audit-export-v1","repository":os.environ["GITHUB_REPOSITORY"],"source_sha":os.environ["GITHUB_SHA"],"run_id":int(os.environ["GITHUB_RUN_ID"]),"tracked_file_count":len(fs),"tracked_bytes":total,"files":fs},indent=2,sort_keys=True)+"\n")
+          source_sha=os.environ["GITHUB_SHA"]
+          raw_entries=subprocess.check_output(["git","ls-tree","-rz","--full-tree",source_sha]).split(b"\0")
+          entries=[]; total=0
+          for raw in raw_entries:
+              if not raw: continue
+              metadata,raw_path=raw.split(b"\t",1); mode,object_type,object_sha=metadata.decode("ascii").split(" "); path=raw_path.decode("utf-8","surrogateescape")
+              entry={"path":path,"mode":mode,"object_type":object_type,"object_sha":object_sha}
+              if object_type=="blob":
+                  data=subprocess.check_output(["git","cat-file","blob",object_sha]); total+=len(data); entry.update({"bytes":len(data),"sha256":hashlib.sha256(data).hexdigest(),"nul_bytes":data.count(b"\0"),"line_breaks":data.count(b"\n")})
+              entries.append(entry)
+          payload={"schema":"full-repository-audit-export-v2","repository":os.environ["GITHUB_REPOSITORY"],"source_sha":source_sha,"run_id":int(os.environ["GITHUB_RUN_ID"]),"tracked_entry_count":len(entries),"tracked_blob_bytes":total,"entries":entries}
+          Path("audit-export/repository-inventory.json").write_text(json.dumps(payload,indent=2,sort_keys=True)+"\n",encoding="utf-8")
           PY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with: {name: "full-repository-audit-${{ github.run_id }}", path: audit-export/, if-no-files-found: error, retention-days: 3, compression-level: 0}
-      - env: {GH_TOKEN: "${{ github.token }}"}
+      - name: Upload exact repository export
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: full-repository-audit-${{ github.run_id }}
+          path: audit-export/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+      - name: Publish final run status
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
         shell: bash
         run: |
+          set -euo pipefail
           python3 - <<'PY'
           import json,os,urllib.request
-          repo=os.environ['GITHUB_REPOSITORY']; sha=os.environ['GITHUB_SHA']; run=os.environ['GITHUB_RUN_ID']
-          data=json.dumps({'state':'success','context':'full-repository-audit-export','description':f'run_id={run}','target_url':f'https://github.com/{repo}/actions/runs/{run}'}).encode()
-          req=urllib.request.Request(f'https://api.github.com/repos/{repo}/statuses/{sha}',data=data,method='POST',headers={'Authorization':f"Bearer {os.environ['GH_TOKEN']}",'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','Content-Type':'application/json'})
-          with urllib.request.urlopen(req) as res:
-              assert res.status==201, res.status
+          repo=os.environ["GITHUB_REPOSITORY"]; sha=os.environ["GITHUB_SHA"]; run_id=os.environ["GITHUB_RUN_ID"]; state="success" if os.environ["JOB_STATUS"]=="success" else "failure"
+          payload=json.dumps({"state":state,"context":"full-repository-audit-export","description":f"run_id={run_id}; state={state}","target_url":f"https://github.com/{repo}/actions/runs/{run_id}"}).encode()
+          req=urllib.request.Request(f"https://api.github.com/repos/{repo}/statuses/{sha}",data=payload,method="POST",headers={"Authorization":f"Bearer {os.environ['GH_TOKEN']}","Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28","Content-Type":"application/json"})
+          with urllib.request.urlopen(req) as response:
+              if response.status != 201: raise SystemExit(response.status)
           PY
