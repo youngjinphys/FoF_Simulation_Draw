@@ -1,0 +1,35 @@
+name: One-shot full repository audit export
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/zz-full-repository-audit-export.yml"]
+permissions:
+  contents: write
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: {fetch-depth: 0}
+      - shell: bash
+        run: |
+          set -euo pipefail; mkdir -p audit-export
+          git archive --format=tar.gz --output=audit-export/repository-main.tar.gz "${GITHUB_SHA}"
+          python3 - <<'PY'
+          import hashlib,json,os,subprocess
+          from pathlib import Path
+          paths=subprocess.check_output(["git","ls-files","-z"]).split(b"\0"); files=[]; total=0
+          for raw in paths:
+              if not raw: continue
+              p=raw.decode("utf-8","surrogateescape"); d=Path(p).read_bytes(); total+=len(d); files.append({"path":p,"bytes":len(d),"sha256":hashlib.sha256(d).hexdigest(),"nul_bytes":d.count(b"\0"),"line_breaks":d.count(b"\n")})
+          Path("audit-export/repository-inventory.json").write_text(json.dumps({"schema":"full-repository-audit-export-v1","repository":os.environ["GITHUB_REPOSITORY"],"source_sha":os.environ["GITHUB_SHA"],"run_id":int(os.environ["GITHUB_RUN_ID"]),"tracked_file_count":len(files),"tracked_bytes":total,"files":files},indent=2,sort_keys=True)+"\n")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: {name: "full-repository-audit-${{ github.run_id }}", path: audit-export/, if-no-files-found: error, retention-days: 3, compression-level: 0}
+      - shell: bash
+        run: |
+          set -euo pipefail
+          printf '{"schema":"full-repository-audit-run-v1","repository":"%s","source_sha":"%s","run_id":%s,"artifact_name":"full-repository-audit-%s"}\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ID" > .repository-full-audit-run.json
+          git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"; git add .repository-full-audit-run.json; git commit -m "chore(audit): record full repository export [skip ci]"
+          for attempt in 1 2 3; do git push origin HEAD:main && exit 0; git fetch origin main; git rebase origin/main; done; exit 1
