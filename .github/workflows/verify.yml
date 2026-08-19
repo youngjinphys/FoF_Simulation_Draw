@@ -48,7 +48,8 @@ jobs:
       - name: Run regression suite
         env:
           MPLBACKEND: Agg
-        run: pytest -q
+          PYTHONPATH: .
+        run: python -m pytest -q
       - name: Publish final status
         if: always() && github.event_name != 'pull_request'
         env:
